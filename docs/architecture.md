@@ -1,8 +1,8 @@
 # 多组织工单系统架构评审
 
-2026-12-15 · 架构提案。工作区、基础组件与[自动化测试](testing.md)已落地，服务端应用和生产迁移待实现。
+2026-12-15 · 架构提案。[单进程联调服务](bots.md)已组装三种平台长连接、组织首页、集成设置和管理 API。真实平台验收、OIDC 和生产迁移待实现。
 
-首版交付一个 Rust Web 服务和一套 PostgreSQL 迁移。平台超级管理员负责开通组织，每个组织独立管理成员和工单。优先保证租户隔离、权限可撤销、变更可审计，再考虑交互和部署复杂度。
+首版以企业微信、飞书和钉钉机器人为主要入口。平台超级管理员负责开通组织，各组织管理自己的机器人、成员、队列和 API 凭据。聊天用来建单、查进度与接收状态变化，组织后台按项目管理工单和配置，管理 API 面向外部自动化。
 
 ## 首版架构决策
 
@@ -10,12 +10,14 @@
 
 | 设计入口 | 需要确定的事项 |
 | --- | --- |
+| [项目与 GitHub Issue](projects.md) | 多项目、角色兼任与禁止自审、AI 查重、私有仓库绑定、执行人改派与完成通知 |
+| [机器人与组织管理 API](integrations.md) | 三个平台的安装身份、群和成员绑定、Token 权限表、消息去重与状态回推 |
 | [前端与组件系统](web.md) | shadcn/ui、T3 Turbo 与 Rust 的边界，Tailwind 构建、主题、组件接口、工作台布局和 Islands 试点 |
 | [组织开通与工单流程](workflows.md) | 路由和权限、首任管理员激活、数据约束、撤权与关单的事务顺序、交付验收 |
 | [自动化测试](testing.md) | 一键检查、数据库隔离、CI、失败复现与后续端到端验收 |
 | [仓库开发规范](../AGENTS.md) | 编程代理的修改范围、Rust 禁用项、安全规则和验证要求 |
 
-默认采用正式版，保留一条独立的兼容性测试路径。当前以 [Leptos 0.8.23](https://docs.rs/crate/leptos/0.8.23) 为候选，计划在试验分支用 [0.9 发布候选版](https://github.com/leptos-rs/leptos/releases) 编译相同页面。正式发布后优先复核上游支持窗口、宏生成代码、转义和表单回归，再更新锁文件。暂不对外发布第二套 JSON API，也不拆微服务。出现独立客户端时，为相同用例增加传输适配器。
+默认采用正式版，保留一条独立的兼容性测试路径。当前以 [Leptos 0.8.23](https://docs.rs/crate/leptos/0.8.23) 为候选，计划在试验分支用 [0.9 发布候选版](https://github.com/leptos-rs/leptos/releases) 编译相同页面。正式发布后优先复核上游支持窗口、宏生成代码、转义和表单回归，再更新锁文件。组织管理 JSON API 使用 `/api/v1/orgs/{org}`，与页面共用业务规则，分别认证。平台消息由独立适配器校验和转换。
 
 ## 未来两年的 LLM 编程选型
 
@@ -23,7 +25,7 @@
 
 | 决策 | 给编程代理的明确入口 | 出错时如何发现 |
 | --- | --- | --- |
-| Axum 显式路由，Leptos 负责渲染 | 一个操作一个可搜索的用例名，表单和后续 API 调用同一用例 | HTTP 测试对照路由、身份、目标组织和预期结果 |
+| Axum 显式路由，Leptos 负责渲染 | 一个操作一个可搜索的用例名，表单和管理 API 调用同一用例 | HTTP 测试对照路由、身份、目标组织和预期结果 |
 | SQLx + 手写 SQL 迁移 | 查询与同名用例对应，提交离线查询元数据 | 编译验证固定查询的参数与返回列，真实 PostgreSQL 验证行权限和并发语义 |
 | Rust 私有字段、不同权限类型、穷尽匹配 | 新状态或新操作在一个定义处声明，权限分支显式列举 | 编译器指出遗漏的分支，正反编译测试检查接口是否被放宽 |
 | Tailwind + Basecoat + 本地组件 | 页面调用已有组件，通过枚举选择样式，主题值集中定义 | 生产 CSS 构建后验证状态样式、键盘操作和不同角色的页面 |
@@ -38,7 +40,7 @@
 4. `postgres/src/tickets/close_ticket.rs` 在事务中读取最新权限、应用领域规则、更新版本和写审计。
 5. `apps/server/tests/close_ticket.rs` 从真实 HTTP 入口验证结果和数据库副作用。
 
-以上路径省略了库路径前的 `crates/`。目前已实现[关单状态转换](../crates/domain/src/tickets.rs)与[重试测试](../crates/domain/tests/close_ticket.rs)。其余层为规划。路由、页面和存储沿用同一用例名。共享逻辑从已有用例中提取，避免引入全局 CRUD 宏、通用基类或只能靠阅读生成代码才能追踪的路由。认证、会话和数据库依赖留在服务端。领域测试可以脱离身份服务、数据库和前端构建运行。
+以上路径省略了库路径前的 `crates/`，描述目标分层。当前可从 [API](../crates/web/src/api.rs) 追踪到[队列授权与关单](../crates/application/src/operations.rs)、[状态转换](../crates/domain/src/tickets.rs)和[平台回推](../crates/connectors/src/lib.rs)。内存实现先验证用例，再以数据库事务替换。领域测试可独立运行。
 
 ### 代理上下文与反馈
 
@@ -84,20 +86,21 @@
 apps/server/             进程入口、配置、路由装配
 crates/domain/           业务 ID、状态机、权限规则、领域错误
 crates/application/      组织、成员和工单用例，定义需要原子完成的存储操作
-crates/postgres/         SQLx、连接池、事务、行级安全上下文
-crates/auth/             OIDC、会话、已验证身份
+crates/connectors/       平台长连接、状态回推和 GitHub Issue 同步
+crates/postgres/         计划接入 SQLx、连接池、事务和行级安全上下文
+crates/auth/             随机凭据与摘要验证，计划接入 OIDC
 crates/web/              Axum 处理器、页面模型和 Leptos 页面
-crates/web/src/ui/       共享组件，限展示逻辑
-crates/web/styles/       主题变量和 Tailwind 入口
+crates/web/styles/       工作台与后台共用 CSS，计划接入 Tailwind
 tools/xtask/             Rust 验证命令、工作区规则、隔离数据库运行器
 tests/postgres/          PostgreSQL 行级隔离、事务和并发契约
-migrations/              按顺序执行的 SQL 迁移与权限配置
+migrations/              计划存放 SQL 迁移与权限配置
 ```
 
 依赖方向由 Cargo 清单约束。箭头指向被依赖方。
 
 ```text
-server → web, auth, application, postgres
+server → web, connectors, auth, application, postgres
+connectors → application
 web → application
 postgres → application, domain, auth
 application → domain, auth
@@ -123,9 +126,11 @@ CI 解析 `cargo metadata --locked --format-version 1 --no-deps`，按上述方�
 | 身份 | 授权范围 |
 | --- | --- |
 | 平台超级管理员 | 创建组织、指定首任管理员、查看开通状态。平台角色本身没有组织工单读取权。 |
-| 组织管理员 | 本组织成员邀请、撤权、组织角色和设置。需要处理工单时另授处理权限，禁止自行提权。 |
+| 组织管理员 | 查看本组织全部工单，维护项目、成员邀请、撤权、组织角色和设置。需要处理工单时另授处理权限，禁止自行提权。 |
 | 工单处理人 | 在授权队列查看、指派和流转工单。 |
 | 普通成员 | 建单，查看或评论自己提交或明确获准参与的工单。 |
+| 聊天成员 | 在已绑定的会话内按项目授予提出人、审查人、执行人和完成通知人。无项目队列只允许建单与本人查询。 |
+| 组织管理 Token | 在授权队列内管理机器人、普通成员和非项目工单。项目 Token 只允许指定项目的建单或查询。禁止授予角色或签发凭据。 |
 
 首位平台管理员由部署方绑定已验证的 `(issuer, subject)`，强制管理员 MFA。组织角色的编辑接口只接受组织角色枚举。平台角色单独存储。使用 OIDC 授权码流程、PKCE S256、一次性 state 和 nonce，固定可信 issuer 与回调地址，校验签名、算法、受众、有效期和 nonce。服务端 HTTP 客户端关闭自动重定向。
 

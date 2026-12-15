@@ -13,6 +13,14 @@
 | `cargo verify db` | 单独执行数据库契约和双连接并发测试。无需 Docker、已有数据库或 `DATABASE_URL`。 |
 | `cargo test --locked -p ticket-domain --test close_ticket` | 只跑关单集成测试。用 `PROPTEST_CASES=4096` 增加属性测试轮数。 |
 | `cargo test --locked -p ticket-web --test ticket_heading` | 只跑 Leptos 服务端组件测试。 |
+| `cargo test --locked -p ticket-web --test integrations` | Axum 请求覆盖首页分组与计数、项目筛选、仓库绑定、成员审批、管理 API、跨组织凭据、CSRF、越权和撤销。 |
+| `cargo test --locked -p ticket-application` | 聊天命令、权限、重复投递、过期、跨组织回执和权限类型编译反例。 |
+| `cargo test --locked -p ticket-connectors --lib github` | 检查仓库筛选、单仓库令牌约束、Webhook 签名、Issue 查重和创建失败后的人工核实。 |
+| `cargo test --locked -p ticket-server` | 验证三个组织各自只配置一个平台、无机器人组织、跨组织应用重复、配置与密钥隔离、GitHub 安装跨组织绑定、重复撤权投递与授权状态竞争。 |
+| `cargo test --locked -p ticket-connectors --lib bots` | 企业微信内存 WebSocket 收发、飞书 Protobuf 控制与确认帧、钉钉 Stream 消息、端点限制及发送回执。 |
+| `cargo test --locked -p ticket-connectors --test events` | 三个平台的合成事件、会话归属和实际回推请求体。无需平台账号。 |
+| `cargo test --locked -p ticket-application --test projects` | 多项目角色、普通项目直接指派、改绑保护、禁止自审、改派后的历史可见性、完成通知和会话撤销。 |
+| `cargo test --locked -p ticket-domain --test project_flow` | 项目工单不能跳过审查、重复流转或重新执行驳回工单。 |
 
 数据库工具默认来自 `pg_config --bindir`。可用 `TICKET_PG_BIN` 指定同一版本的 `initdb`、`pg_ctl`、`postgres`、`psql` 与 `pgbench` 所在目录。缺少工具时明确失败。运行器清空子进程环境，使用独立的私有目录和本地套接字，关闭 TCP 监听。成功或正常报错时停止并清理实例。若停止失败会保留路径供排查。强制终止进程可能绕过清理。
 
@@ -25,6 +33,8 @@
 | [领域规则](../crates/domain/src/tickets.rs) | 非正版本号、版本溢出时的部分更新、外部代码直接写入状态、传入未校验的裸整数。正向调用与 `compile_fail` 成对执行。 |
 | [关单与重试](../crates/domain/tests/close_ticket.rs) | 首次成功只加一个版本，旧版本和重复提交不得改变结果。[proptest](https://docs.rs/proptest/latest/proptest/) 随机生成包含有效和无效版本的请求序列，失败时缩减到便于复现的输入。 |
 | [页面渲染](../crates/web/tests/ticket_heading.rs) | 标题被解释成 HTML、状态文字缺失、状态和样式错配。直接渲染 Leptos 组件。 |
+| [平台样例](../crates/connectors/tests/events.rs) · [聊天工单](../crates/application/tests/chat.rs) | 错误平台租户、私聊或错误 @ 对象、重复建单、越权查询、撤权后投递、其他组织同编号回执错误确认。 |
+| [管理接口](../crates/web/tests/integrations.rs) | Cookie 混用、重复认证头、跨站请求、伪造管理员、过期版本、撤销后继续使用 Token。 |
 | [租户隔离](../tests/postgres/isolation.sql) | 上下文缺失、事务提交或回滚后残留、跨组织读写及关联、审计写失败时工单未回滚。 |
 | [并发事务](../tests/postgres/concurrent.sql) 与 [结果断言](../tests/postgres/verify.sql) | 两人各自撤权导致组织失去管理员、同时关单导致重复变更或多写审计、另一组织的数据受到影响。 |
 
@@ -43,7 +53,8 @@
 
 | 接入时机 | 选择与验收 |
 | --- | --- |
-| 首批 Axum 路由 | 用 Tower `ServiceExt::oneshot` 穿过完整 Router 和中间件。按[业务流程](workflows.md)独立维护方法、路径、身份、资源、响应与副作用矩阵。新增路由必须登记允许与拒绝场景。 |
+| 完整服务装配 | 沿用集成模块的 Tower `ServiceExt::oneshot` 测试，覆盖生产中间件与数据库。按[业务流程](workflows.md)维护允许与拒绝场景。 |
+| 机器人真实连接 | 用独立测试租户检查平台授权、重连、回调重投、群成员身份、拒绝伪造来源、限流和送达确认。基于内存的样例没有覆盖网络或持久化。 |
 | SQLx 存储 | 在隔离集群内为并行测试分配独立库。[sqlx::test](https://docs.rs/sqlx/latest/sqlx/attr.test.html) 的建库连接只用于准备，业务另建受限连接池。将池大小设为一验证上下文复用，至少两个连接验证竞争。再做空库迁移、旧版升级、离线查询元数据校验。 |
 | OIDC 和会话 | [wiremock](https://docs.rs/wiremock/latest/wiremock/) 替代外部依赖，覆盖签名与密钥轮换、state 和 nonce 重放、过期、错误受众、回调失败、退出与撤权。发布前在隔离身份服务中验证真实 MFA。 |
 | 可启动的工作台 | 用 Rust [thirtyfour](https://docs.rs/thirtyfour/latest/thirtyfour/) 驱动 WebDriver。PR 跑无脚本主流程，定时扩展到 Firefox、窄屏、键盘操作、跨标签页组织切换和生产 CSS。用真实页面验证按钮隐藏，另外直接提交请求验证服务端拒绝。 |

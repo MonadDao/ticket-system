@@ -17,6 +17,26 @@ fn every_status_has_visible_text_and_matching_colors() {
     for (status, label, classes) in [
         (Status::Open, "待处理", "bg-status-open text-status-open-fg"),
         (
+            Status::PendingReview,
+            "待审查",
+            "bg-status-open text-status-open-fg",
+        ),
+        (
+            Status::Rejected,
+            "已驳回",
+            "bg-status-closed text-status-closed-fg",
+        ),
+        (
+            Status::AwaitingIssue,
+            "待关联 GitHub Issue",
+            "bg-status-open text-status-open-fg",
+        ),
+        (
+            Status::InProgress,
+            "执行中",
+            "bg-status-open text-status-open-fg",
+        ),
+        (
             Status::Closed,
             "已关闭",
             "bg-status-closed text-status-closed-fg",

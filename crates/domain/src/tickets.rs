@@ -5,8 +5,31 @@ use std::{error::Error, fmt};
 pub enum Status {
     /// A queue agent may close this ticket after authorization.
     Open,
+    /// A project member submitted the request.
+    PendingReview,
+    /// A reviewer declined the request. Terminal.
+    Rejected,
+    /// Review passed. A GitHub issue must be linked before execution.
+    AwaitingIssue,
+    /// The designated executor can finish the work. Any required issue is linked.
+    InProgress,
     /// No further close may be committed.
     Closed,
+}
+
+/// Named operations for the reviewed project workflow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectAction {
+    /// Accept the request for issue matching.
+    Approve,
+    /// Assign work directly in a project without a repository.
+    ApproveDirect,
+    /// Decline the request before any external publication.
+    Reject,
+    /// Bind the verified GitHub issue.
+    LinkIssue,
+    /// Mark the assigned work complete.
+    Finish,
 }
 
 /// A positive, monotonically increasing revision stored as a PostgreSQL `bigint`.
@@ -60,6 +83,8 @@ pub enum CloseError {
     StaleVersion,
     /// The revision matches but the ticket is already closed.
     AlreadyClosed,
+    /// Workflow policy forbids this operation at the current stage.
+    WrongStage,
     /// The next revision would overflow the database column.
     VersionExhausted,
 }
@@ -69,6 +94,7 @@ impl fmt::Display for CloseError {
         f.write_str(match self {
             Self::StaleVersion => "ticket version does not match",
             Self::AlreadyClosed => "ticket is already closed",
+            Self::WrongStage => "operation not permitted at this stage",
             Self::VersionExhausted => "ticket version cannot be incremented",
         })
     }
@@ -103,6 +129,45 @@ pub struct TicketState {
 }
 
 impl TicketState {
+    /// Creates a project ticket that must be reviewed before execution.
+    pub const fn submit() -> Self {
+        Self {
+            status: Status::PendingReview,
+            version: TicketVersion::INITIAL,
+        }
+    }
+
+    /// Applies one project operation, changing state and version together.
+    ///
+    /// # Errors
+    /// A stale version, illegal transition or exhausted counter leaves the ticket unchanged.
+    pub fn transition(
+        &mut self,
+        action: ProjectAction,
+        expected: TicketVersion,
+    ) -> Result<(), CloseError> {
+        if self.version != expected {
+            return Err(CloseError::StaleVersion);
+        }
+        let status = match action {
+            ProjectAction::Approve if self.status == Status::PendingReview => Status::AwaitingIssue,
+            ProjectAction::ApproveDirect if self.status == Status::PendingReview => {
+                Status::InProgress
+            }
+            ProjectAction::Reject if self.status == Status::PendingReview => Status::Rejected,
+            ProjectAction::LinkIssue if self.status == Status::AwaitingIssue => Status::InProgress,
+            ProjectAction::Finish if self.status == Status::InProgress => Status::Closed,
+            ProjectAction::Approve
+            | ProjectAction::ApproveDirect
+            | ProjectAction::Reject
+            | ProjectAction::LinkIssue
+            | ProjectAction::Finish => return Err(CloseError::WrongStage),
+        };
+        self.version = self.version.next().ok_or(CloseError::VersionExhausted)?;
+        self.status = status;
+        Ok(())
+    }
+
     /// Creates an open ticket at revision one.
     pub const fn open() -> Self {
         Self {
@@ -142,6 +207,10 @@ impl TicketState {
         }
         match self.status {
             Status::Closed => Err(CloseError::AlreadyClosed),
+            Status::PendingReview
+            | Status::Rejected
+            | Status::AwaitingIssue
+            | Status::InProgress => Err(CloseError::WrongStage),
             Status::Open => {
                 self.version = self.version.next().ok_or(CloseError::VersionExhausted)?;
                 self.status = Status::Closed;

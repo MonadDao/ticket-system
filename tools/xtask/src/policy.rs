@@ -72,11 +72,12 @@ fn check_member(
     );
     let allowed: &[&str] = match name {
         "ticket-domain" | "ticket-auth" | "ticket-xtask" => &[],
-        "ticket-web" => &["ticket-application"],
+        "ticket-web" | "ticket-connectors" => &["ticket-application"],
         "ticket-application" => &["ticket-domain", "ticket-auth"],
         "ticket-postgres" => &["ticket-application", "ticket-domain", "ticket-auth"],
         "ticket-server" => &[
             "ticket-web",
+            "ticket-connectors",
             "ticket-auth",
             "ticket-application",
             "ticket-postgres",

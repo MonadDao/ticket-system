@@ -2,4 +2,6 @@
 
 mod tickets;
 
-pub use tickets::{CloseError, InvalidTicketVersion, Status, TicketState, TicketVersion};
+pub use tickets::{
+    CloseError, InvalidTicketVersion, ProjectAction, Status, TicketState, TicketVersion,
+};
