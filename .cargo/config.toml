@@ -1,0 +1,2 @@
+[alias]
+verify = "run --quiet --locked --package ticket-xtask --"
