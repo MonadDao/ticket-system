@@ -1,15 +1,12 @@
 //! Render the real organization home with synthetic data, without a server or network.
-use axum::{
-    body::{Body, to_bytes},
-    http::Request,
-};
 use ticket_application::{
     Error, Incoming, OrgId, Organization, Platform,
     ProjectRole::{Executor, Requester, Reviewer},
     QueueId,
 };
-use ticket_web::{Organizations, integration_router};
-use tower::ServiceExt;
+use ticket_web::{Organizations, workspace};
+use trillium_router::Router;
+use trillium_testing::TestServer;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -62,16 +59,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or(Error::NotFound)?;
     org.resolve_issue(job, Some(12))?;
 
-    let router = integration_router(Organizations::new("https://demo.example", vec![org])?);
-    let request = Request::builder()
-        .uri("/o/1")
-        .header("cookie", format!("__Host-ticket={}", cookie.expose()))
-        .body(Body::empty())?;
-    let response = router.oneshot(request).await?;
-    if !response.status().is_success() {
+    let orgs = Organizations::new("https://demo.example", vec![org])?;
+    let server = TestServer::new(workspace(orgs, Router::new())).await;
+    let response = server
+        .get("/o/1")
+        .with_request_header("cookie", format!("__Host-ticket={}", cookie.expose()))
+        .await;
+    if response.status() != trillium::Status::Ok {
         return Err(Error::Unavailable.into());
     }
-    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    let html = std::str::from_utf8(response.body_bytes())?;
     if html.contains(cookie.expose()) || html.contains("name=\"csrf\"") {
         return Err(Error::Forbidden.into());
     }

@@ -11,7 +11,9 @@ mod projects;
 
 pub use admin::session_cookie;
 pub use github::{github_connect, github_selection};
-pub use integrations::{Failure, Organizations, integration_router, protect};
+pub use integrations::{Organizations, workspace};
+
+pub mod http;
 
 /// Ticket views for authorized page models.
 pub mod tickets;

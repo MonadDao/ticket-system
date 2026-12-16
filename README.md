@@ -6,7 +6,7 @@
 
 ## 快速验证
 
-安装 Git、Rust 1.92.0 或更高版本、rustfmt 和 Clippy。在 macOS 或 Linux 上执行以下命令即可运行不依赖数据库的检查。
+安装 Git 和 rustup。仓库的 `rust-toolchain.toml` 指定 Rust 1.100.1、rustfmt 和 Clippy。在 macOS 或 Linux 上执行以下命令即可运行不依赖数据库的检查。
 
 ```sh
 git clone https://github.com/MonadDao/ticket-system.git

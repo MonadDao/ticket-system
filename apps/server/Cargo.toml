@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 base64 = "0.22"
 sha2 = "0.10"
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 ticket-application = { path = "../../crates/application" }
@@ -20,6 +19,10 @@ ticket-auth = { path = "../../crates/auth" }
 ticket-connectors = { path = "../../crates/connectors" }
 ticket-web = { path = "../../crates/web" }
 tokio = { version = "1", features = ["rt", "macros", "net"] }
+trillium.workspace = true
+trillium-router.workspace = true
+trillium-tokio = { version = "0.6.4", default-features = false }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+tempfile = "3.25"
+trillium-testing.workspace = true

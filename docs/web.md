@@ -6,7 +6,7 @@
 
 `GET /o/{org}` 从[应用层](../crates/application/src/board.rs)读取当前会话授权后的分组。管理员查看全部，普通成员仅看[本人参与的工单](projects.md#组织首页)。项目和状态筛选可以组合。工单行使用原生 `details` 展开，成员可通过有版本校验的表单审查或完成。窄屏显示项目与状态导航、编号、标题和状态，展开后显示人员和操作。管理员可从分组跳到对应的项目设置。
 
-当前 [workspace.css](../crates/web/styles/workspace.css) 由 Axum 在 `/assets/workspace.css` 提供。CSP 只允许同源样式，页面无需脚本、远程字体或第三方资源。样式随二进制编译，目前和页面一样禁用缓存。运行 `cargo run --locked -p ticket-web --example board` 可使用[合成数据](../crates/web/examples/board.rs)输出完整首页 HTML，样式链接指向同源路由，不会启动服务器或访问外部服务。
+当前 [workspace.css](../crates/web/styles/workspace.css) 由 Trillium 在 `/assets/workspace.css` 提供。CSP 只允许同源样式，页面无需脚本、远程字体或第三方资源。样式随二进制编译，目前和页面一样禁用缓存。运行 `cargo run --locked -p ticket-web --example board` 可使用[合成数据](../crates/web/examples/board.rs)通过内存 HTTP 输出完整首页 HTML。样式链接指向同源路由，示例无需开放端口或访问外部服务。
 
 ## 如何在 Leptos 中使用 shadcn/ui
 
@@ -72,7 +72,7 @@ pub fn TicketStatusBadge(status: Status) -> impl IntoView {
 
 ### SSR 验证记录
 
-在独立的 Rust 1.92.0、Edition 2024 样例中设置 `unsafe_code = "forbid"`，使用 `leptos = { version = "=0.8.23", default-features = false, features = ["ssr"] }`。将上面的标签与标题、按钮组合为一行，通过 `view!` 和 `.to_html()` 检查以下输出。
+迁移前的独立 SSR 样例使用 Rust 1.92.0、Edition 2024 和 Leptos 0.8.23，并设置 `unsafe_code = "forbid"`。样例将标签、标题和按钮组合成一行，通过 `view!` 和 `.to_html()` 检查以下输出。当前的转义和状态样式验证见 [ticket_heading.rs](../crates/web/tests/ticket_heading.rs)。
 
 - 标题 `<script>1</script>` 变成 `&lt;script&gt;1&lt;/script&gt;`，没有生成可执行的脚本标签。
 - 打开状态输出配对的背景和文字类名，关闭状态输出「已关闭」。按钮保留 `class="btn"` 和 `data-variant="outline"`。
@@ -122,7 +122,7 @@ html.dark {
 
 ## 渐进交互和验收
 
-1. **首版 SSR**。链接、GET 筛选、原生选择框、POST 表单和独立确认页。Axum 完成授权与错误映射后再渲染，授权前不发送页面片段。无脚本页面从 `default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` 开始验证 [CSP](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html)。登录通过同源入口重定向到已配置的身份服务，实际浏览器验证[表单与重定向](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/form-action)。
+1. **首版 SSR**。链接、GET 筛选、原生选择框、POST 表单和独立确认页。Trillium 处理器先完成授权，再调用 Leptos 渲染。无脚本页面从 `default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'` 开始验证 [CSP](https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html)。登录通过同源入口重定向到已配置的身份服务，实际浏览器验证[表单与重定向](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/form-action)。
 2. **首个可选增强**。队列批量勾选需要即时计数时，试验 [Leptos Islands](https://docs.rs/leptos/0.8.23/leptos/attr.island.html)。保留原生复选框、分页和表单提交。增强组件只操作本页已授权的选择项。每个提交的工单都需复核组织、队列与版本。先验证禁用脚本、加载失败与水合失败时仍能完成操作。
 3. **构建隔离**。启用 Islands 时把需要在浏览器执行的代码移到独立组件 crate，分别构建服务端和 WASM 目标。禁止把 `web` 整体编译到浏览器。检查依赖树与序列化属性，排除 SQLx、OIDC、密钥和服务端权限类型。独立评审 WASM 加载脚本、CSP 及冷启动成本。不要让两个库控制同一段 DOM。
 4. **组件回归**。测试专用样例页覆盖所有变体。CI 从生产 CSS 验证所需选择器，浏览器检查表单关联标签、错误摘要锚点、键盘顺序、可见焦点、减少动态效果、320 CSS 像素布局、状态文字与截断长标题。业务验收还要直接提交隐藏的操作，确认服务端拒绝。样例页不进生产路由。

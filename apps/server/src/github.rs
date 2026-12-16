@@ -6,24 +6,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Form, Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    middleware,
-    response::{Html, Redirect},
-    routing::{get, post},
-};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use ticket_application::{Error, OrgId};
 use ticket_auth::{Secret, Verifier};
 use ticket_connectors::github::{GithubApp, GithubInstallation};
-use ticket_web::{Failure, Organizations, github_selection, protect, session_cookie};
+use ticket_web::{
+    Organizations, github_selection,
+    http::{self, Failure, Response},
+    session_cookie,
+};
+use trillium::{Conn, Headers, Method, Status};
+use trillium_router::Router;
 
 const CALLBACK: &str = "/integrations/github/callback";
+pub(super) const WEBHOOK_BODY_LIMIT: u64 = 1024 * 1024;
+pub(super) const OAUTH_FORM_LIMIT: u64 = 2 * 1024 * 1024;
 const VALID_FOR: Duration = Duration::from_secs(600);
 const HISTORY: usize = 4096;
 
@@ -87,22 +86,15 @@ impl Github {
         }
     }
 
-    pub(super) fn router(&self) -> Router {
-        Router::new()
-            .route("/o/{org}/settings/github/install", get(Self::install))
-            .route("/o/{org}/settings/github/connect", post(Self::connect))
-            .route(CALLBACK, get(Self::callback))
-            .route("/o/{org}/settings/github/confirm", post(Self::confirm))
-            .route(
-                "/o/{org}/settings/github/disconnect",
-                post(Self::disconnect),
-            )
-            .route(
-                "/integrations/github/webhook",
-                post(Self::webhook).layer(DefaultBodyLimit::max(1024 * 1024)),
-            )
-            .layer(middleware::map_response(protect))
-            .with_state(self.clone())
+    pub(super) fn routes(router: Router) -> Router {
+        let read = [Method::Get, Method::Head];
+        router
+            .any(&read, "/o/:org/settings/github/install", Self::install)
+            .post("/o/:org/settings/github/connect", Self::connect)
+            .any(&read, CALLBACK, Self::callback)
+            .post("/o/:org/settings/github/confirm", Self::confirm)
+            .post("/o/:org/settings/github/disconnect", Self::disconnect)
+            .post("/integrations/github/webhook", Self::webhook)
     }
 
     pub(super) async fn serve(&self, org: OrgId) -> Result<(), Error> {
@@ -122,7 +114,7 @@ impl Github {
     fn authorize<'a>(
         &self,
         org: OrgId,
-        headers: &'a HeaderMap,
+        headers: &'a Headers,
         csrf: Option<&str>,
     ) -> Result<&'a str, Error> {
         if csrf.is_some() && header(headers, "origin")? != self.orgs.origin() {
@@ -139,23 +131,26 @@ impl Github {
         Ok(cookie)
     }
 
-    async fn install(
-        State(this): State<Self>,
-        Path(org): Path<u64>,
-        headers: HeaderMap,
-    ) -> Result<Redirect, Failure> {
-        this.authorize(OrgId(org), &headers, None)?;
-        Ok(Redirect::to(&this.app.install_url()))
+    async fn install(conn: Conn) -> Conn {
+        let result = (|| {
+            let org = OrgId(http::number(&conn, "org")?);
+            let this = http::state::<Self>(&conn)?;
+            this.authorize(org, conn.request_headers(), None)?;
+            Ok(Response::redirect(this.app.install_url()))
+        })();
+        Response::send(conn, result)
     }
 
-    async fn connect(
-        State(this): State<Self>,
-        Path(org): Path<u64>,
-        headers: HeaderMap,
-        Form(form): Form<Start>,
-    ) -> Result<Html<String>, Failure> {
-        let org = OrgId(org);
-        this.authorize(org, &headers, Some(&form.csrf))?;
+    async fn connect(mut conn: Conn) -> Conn {
+        let result = Self::begin_connect(&mut conn).await;
+        Response::send(conn, result)
+    }
+
+    async fn begin_connect(conn: &mut Conn) -> Result<Response, Failure> {
+        let org = OrgId(http::number(conn, "org")?);
+        let form = http::form::<Start>(conn, OAUTH_FORM_LIMIT).await?;
+        let this = http::state::<Self>(conn)?;
+        this.authorize(org, conn.request_headers(), Some(&form.csrf))?;
         let (state, nonce) = Verifier::issue().map_err(|_| Error::Unavailable)?;
         let (_, pkce) = Verifier::issue().map_err(|_| Error::Unavailable)?;
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.expose().as_bytes()));
@@ -175,17 +170,20 @@ impl Github {
                 epoch,
             },
         );
-        Ok(ticket_web::github_connect(target))
+        Ok(Response::html(ticket_web::github_connect(target)))
     }
 
-    async fn callback(
-        State(this): State<Self>,
-        headers: HeaderMap,
-        Query(query): Query<Callback>,
-    ) -> Result<Html<String>, Failure> {
+    async fn callback(conn: Conn) -> Conn {
+        let result = Self::complete_oauth(&conn).await;
+        Response::send(conn, result)
+    }
+
+    async fn complete_oauth(conn: &Conn) -> Result<Response, Failure> {
+        let query = http::query::<Callback>(conn)?;
+        let this = http::state::<Self>(conn)?;
         let (org, nonce) = query.state.split_once('.').ok_or(Error::Invalid)?;
         let id = OrgId(org.parse().map_err(|_| Error::Invalid)?);
-        let cookie = this.authorize(id, &headers, None)?;
+        let cookie = this.authorize(id, conn.request_headers(), None)?;
         if query.code.is_empty() || query.code.len() > 512 {
             return Err(Error::Invalid.into());
         }
@@ -209,32 +207,41 @@ impl Github {
             .lock()
             .map_err(|_| Error::Unavailable)?
             .stage_choices(id, nonce, choices)?;
-        Ok(github_selection(id, csrf, nonce.to_owned(), proof))
+        Ok(Response::html(github_selection(
+            id,
+            csrf,
+            nonce.to_owned(),
+            proof,
+        )))
     }
 
-    async fn confirm(
-        State(this): State<Self>,
-        Path(id): Path<u64>,
-        headers: HeaderMap,
-        Form(form): Form<Confirmation>,
-    ) -> Result<Redirect, Failure> {
-        let org = OrgId(id);
-        let cookie = this.authorize(org, &headers, Some(&form.csrf))?;
+    async fn confirm(mut conn: Conn) -> Conn {
+        let result = Self::confirm_installation(&mut conn).await;
+        Response::send(conn, result)
+    }
+
+    async fn confirm_installation(conn: &mut Conn) -> Result<Response, Failure> {
+        let org = OrgId(http::number(conn, "org")?);
+        let form = http::form::<Confirmation>(conn, OAUTH_FORM_LIMIT).await?;
+        let this = http::state::<Self>(conn)?;
+        let cookie = this.authorize(org, conn.request_headers(), Some(&form.csrf))?;
         this.control
             .lock()
             .map_err(|_| Error::Unavailable)?
             .commit(&this.orgs, org, cookie, form.installation, &form.proof)?;
-        Ok(settings(id))
+        Ok(settings(org))
     }
 
-    async fn disconnect(
-        State(this): State<Self>,
-        Path(id): Path<u64>,
-        headers: HeaderMap,
-        Form(form): Form<Selection>,
-    ) -> Result<Redirect, Failure> {
-        let org = OrgId(id);
-        let cookie = this.authorize(org, &headers, Some(&form.csrf))?;
+    async fn disconnect(mut conn: Conn) -> Conn {
+        let result = Self::disconnect_installation(&mut conn).await;
+        Response::send(conn, result)
+    }
+
+    async fn disconnect_installation(conn: &mut Conn) -> Result<Response, Failure> {
+        let org = OrgId(http::number(conn, "org")?);
+        let form = http::form::<Selection>(conn, OAUTH_FORM_LIMIT).await?;
+        let this = http::state::<Self>(conn)?;
+        let cookie = this.authorize(org, conn.request_headers(), Some(&form.csrf))?;
         let mut c = this.control.lock().map_err(|_| Error::Unavailable)?;
         if c.owners.get(&form.installation) != Some(&org) {
             return Err(Error::NotFound.into());
@@ -245,17 +252,21 @@ impl Github {
             Ok(())
         })?;
         c.attempts.remove(&org);
-        Ok(settings(id))
+        Ok(settings(org))
     }
 
-    async fn webhook(
-        State(this): State<Self>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Result<StatusCode, Failure> {
-        let event = header(&headers, "x-github-event")?;
-        let signature = header(&headers, "x-hub-signature-256")?;
-        let delivery = header(&headers, "x-github-delivery")?;
+    async fn webhook(mut conn: Conn) -> Conn {
+        let result = Self::receive_webhook(&mut conn).await;
+        Response::send(conn, result)
+    }
+
+    async fn receive_webhook(conn: &mut Conn) -> Result<Response, Failure> {
+        let body = http::bytes(conn, WEBHOOK_BODY_LIMIT).await?;
+        let this = http::state::<Self>(conn)?;
+        let headers = conn.request_headers();
+        let event = header(headers, "x-github-event")?;
+        let signature = header(headers, "x-hub-signature-256")?;
+        let delivery = header(headers, "x-github-delivery")?;
         if delivery.len() != 36 || !delivery.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(Error::Invalid.into());
         }
@@ -265,7 +276,7 @@ impl Github {
                 .map_err(|_| Error::Unavailable)?
                 .apply_revocation(&this.orgs, delivery, revoke)?;
         }
-        Ok(StatusCode::NO_CONTENT)
+        Ok(Response::empty(Status::NoContent))
     }
 }
 
@@ -385,11 +396,11 @@ impl Control {
     }
 }
 
-fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Error> {
-    let mut all = headers.get_all(name).iter();
+fn header<'a>(headers: &'a Headers, name: &str) -> Result<&'a str, Error> {
+    let mut all = headers.get_values(name).ok_or(Error::Forbidden)?.iter();
     let value = all
         .next()
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.as_str())
         .ok_or(Error::Forbidden)?;
     if all.next().is_some() {
         return Err(Error::Invalid);
@@ -397,8 +408,8 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, Error> {
     Ok(value)
 }
 
-fn settings(id: u64) -> Redirect {
-    Redirect::to(&format!("/o/{id}/settings/integrations#github"))
+fn settings(org: OrgId) -> Response {
+    Response::redirect(format!("/o/{}/settings/integrations#github", org.0))
 }
 
 #[cfg(test)]

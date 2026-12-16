@@ -1,17 +1,87 @@
 //! Exercise the real HTTP router, including browser/API isolation and revocation.
-use axum::{
-    Router,
-    body::{Body, to_bytes},
-    http::{Method, Request, StatusCode},
-};
+use http::{Method, Request, StatusCode};
 use ticket_application::{BotId, Incoming, OrgId, Organization, Platform, QueueId, Scope};
-use ticket_web::{Organizations, integration_router};
-use tower::ServiceExt;
+use ticket_web::{Organizations, workspace};
+use trillium::Handler;
+use trillium_router::Router;
+use trillium_testing::{ConnTest, TestServer};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 const PAGE: &str = "/o/1/settings/integrations";
 const ORIGIN: &str = "https://tickets.example";
+
+#[tokio::test]
+async fn route_matching_preserves_methods_and_numeric_parameters() -> TestResult<()> {
+    let (org, session) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let server = test_server(Organizations::new(ORIGIN, vec![org])?).await;
+
+    server
+        .build("HEAD", "/o/%31")
+        .with_request_header("cookie", format!("__Host-ticket={}", session.expose()))
+        .await
+        .assert_ok()
+        .assert_body("")
+        .assert_header("content-type", "text/html; charset=utf-8");
+    server.get("/o/invalid").await.assert_status(400);
+    for path in ["/o/1/", "/o/1/tickets/", "/o/1/unknown"] {
+        server
+            .get(path)
+            .await
+            .assert_status(404)
+            .assert_header("cache-control", "private, no-store");
+    }
+    let response = server.build("OPTIONS", "/o/1").await;
+    response
+        .assert_status(405)
+        .assert_header("x-content-type-options", "nosniff");
+    let allow = response
+        .response_headers()
+        .get_str("allow")
+        .ok_or("missing Allow")?;
+    assert_eq!(
+        allow
+            .split(',')
+            .map(str::trim)
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["GET", "HEAD"].into()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn management_json_honors_the_existing_body_limit() -> TestResult<()> {
+    let (mut org, session) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let token = org
+        .admin(session.expose())?
+        .issue(QueueId(7), &[Scope::TicketsCreate])?
+        .expose();
+    let state = Organizations::new(ORIGIN, vec![org])?;
+    let server = test_server(state.clone()).await;
+    let input = r#"{"title":"合成工单"}"#;
+    let exact_limit = format!("{input}{}", " ".repeat(8192 - input.len()));
+
+    for (body, status) in [(exact_limit.clone(), 201), (format!("{exact_limit} "), 422)] {
+        server
+            .post("/api/v1/orgs/1/tickets")
+            .with_request_header("authorization", format!("Bearer {token}"))
+            .with_request_header("content-type", "application/vnd.ticket+json")
+            .with_body(body)
+            .await
+            .assert_status(status);
+    }
+    state.with_org(OrgId(1), |org| {
+        assert_eq!(
+            org.audit()
+                .iter()
+                .filter(|entry| entry.action == "ticket.create")
+                .count(),
+            1
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn retrying_a_create_is_scoped_to_the_token_and_original_input() -> TestResult<()> {
@@ -20,9 +90,9 @@ async fn retrying_a_create_is_scoped_to_the_token_and_original_input() -> TestRe
     let first = admin.issue(QueueId(7), &[Scope::TicketsCreate])?.expose();
     let other = admin.issue(QueueId(7), &[Scope::TicketsCreate])?.expose();
     let state = Organizations::new(ORIGIN, vec![org])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     let title = r#"{"title":"打印机离线"}"#;
-    let request = |token: &str, body| -> TestResult<Request<Body>> {
+    let request = |token: &str, body| -> TestResult<Request<Vec<u8>>> {
         let mut req = api("POST", "1/tickets", token, body)?;
         req.headers_mut()
             .insert("idempotency-key", "event-1".parse()?);
@@ -57,36 +127,64 @@ async fn retrying_a_create_is_scoped_to_the_token_and_original_input() -> TestRe
     Ok(())
 }
 
-async fn send(router: &Router, req: Request<Body>, expected: StatusCode) -> TestResult<String> {
-    let response = router.clone().oneshot(req).await?;
-    assert_eq!(response.status(), expected);
-    assert_eq!(response.headers()["cache-control"], "private, no-store");
-    Ok(String::from_utf8(
-        to_bytes(response.into_body(), 65536).await?.to_vec(),
-    )?)
+async fn test_server(organizations: Organizations) -> TestServer<impl Handler> {
+    TestServer::new(workspace(organizations, Router::new())).await
 }
 
-fn page(cookie: &str) -> axum::http::request::Builder {
+async fn request(router: &TestServer<impl Handler>, req: Request<Vec<u8>>) -> ConnTest {
+    let (parts, body) = req.into_parts();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    let mut request = router.build(parts.method.as_str(), path);
+    for name in parts.headers.keys() {
+        let values = parts
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        request = request.with_request_header(name.as_str().to_owned(), values);
+    }
+    request.with_body(body).await
+}
+
+async fn send(
+    router: &TestServer<impl Handler>,
+    req: Request<Vec<u8>>,
+    expected: StatusCode,
+) -> TestResult<String> {
+    let response = request(router, req).await;
+    response
+        .assert_status(expected.as_u16())
+        .assert_header("cache-control", "private, no-store")
+        .assert_header("referrer-policy", "no-referrer")
+        .assert_header("x-content-type-options", "nosniff");
+    Ok(String::from_utf8(response.body_bytes().to_vec())?)
+}
+
+fn page(cookie: &str) -> http::request::Builder {
     Request::builder()
         .uri(PAGE)
         .header("cookie", format!("__Host-ticket={cookie}"))
 }
 
-fn form(cookie: &str, csrf: &str, input: &str) -> TestResult<Request<Body>> {
+fn form(cookie: &str, csrf: &str, input: &str) -> TestResult<Request<Vec<u8>>> {
     Ok(page(cookie)
         .method(Method::POST)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("origin", ORIGIN)
-        .body(Body::from(format!("csrf={csrf}&{input}")))?)
+        .body(format!("csrf={csrf}&{input}").into_bytes())?)
 }
 
-fn api(method: &str, path: &str, token: &str, input: &'static str) -> TestResult<Request<Body>> {
+fn api(method: &str, path: &str, token: &str, input: &'static str) -> TestResult<Request<Vec<u8>>> {
     Ok(Request::builder()
         .method(method)
         .uri(format!("/api/v1/orgs/{path}"))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
-        .body(Body::from(input))?)
+        .body(input.as_bytes().to_vec())?)
 }
 
 #[tokio::test]
@@ -96,8 +194,8 @@ async fn admin_configures_chat_then_api_closes_and_revocation_takes_effect() -> 
     let cookie = session.expose();
     let csrf = a.admin(cookie)?.csrf().to_owned();
     let state = Organizations::new(ORIGIN, vec![a, b])?;
-    let router = integration_router(state.clone());
-    let settings = send(&router, page(cookie).body(Body::empty())?, StatusCode::OK).await?;
+    let router = test_server(state.clone()).await;
+    let settings = send(&router, page(cookie).body(Vec::new())?, StatusCode::OK).await?;
     for expected in ["企业微信", "飞书", "钉钉", "members:write", &csrf] {
         assert!(settings.contains(expected));
     }
@@ -113,7 +211,7 @@ async fn admin_configures_chat_then_api_closes_and_revocation_takes_effect() -> 
     ] {
         send(&router, form(cookie, &csrf, input)?, StatusCode::SEE_OTHER).await?;
     }
-    let page_html = send(&router, page(cookie).body(Body::empty())?, StatusCode::OK).await?;
+    let page_html = send(&router, page(cookie).body(Vec::new())?, StatusCode::OK).await?;
     assert!(page_html.contains("bob"));
     let issue = "action=issue&queue=7&members%3Awrite=yes&tickets%3Aread=yes&tickets%3Aclose=yes";
     let receipt = send(&router, form(cookie, &csrf, issue)?, StatusCode::OK).await?;
@@ -123,7 +221,7 @@ async fn admin_configures_chat_then_api_closes_and_revocation_takes_effect() -> 
         .ok_or("missing credential")?
         .0;
     assert!(token.starts_with("tkt_1."));
-    let settings = send(&router, page(cookie).body(Body::empty())?, StatusCode::OK).await?;
+    let settings = send(&router, page(cookie).body(Vec::new())?, StatusCode::OK).await?;
     assert!(!settings.contains(token));
 
     let add_member = r#"{"bot_id":1,"sender":"alice"}"#;
@@ -215,7 +313,7 @@ async fn browser_and_machine_credentials_are_not_interchangeable() -> TestResult
     let token = admin.issue(QueueId(7), &[Scope::BotsWrite])?.expose();
     let csrf = admin.csrf().to_owned();
     let state = Organizations::new(ORIGIN, vec![org])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     let issue = "action=issue&queue=7&bots%3Awrite=yes";
     send(
         &router,
@@ -250,9 +348,7 @@ async fn browser_and_machine_credentials_are_not_interchangeable() -> TestResult
     req.headers_mut()
         .append("authorization", "Bearer invalid".parse()?);
     send(&router, req, StatusCode::UNAUTHORIZED).await?;
-    let only_cookie = page(cookie)
-        .uri("/api/v1/orgs/1/bots")
-        .body(Body::empty())?;
+    let only_cookie = page(cookie).uri("/api/v1/orgs/1/bots").body(Vec::new())?;
     send(&router, only_cookie, StatusCode::UNAUTHORIZED).await?;
     state.with_org(OrgId(1), |org| {
         assert_eq!(org.audit().len(), 1);
@@ -267,7 +363,7 @@ async fn management_api_is_limited_to_explicit_operations() -> TestResult<()> {
     let mut admin = org.admin(session.expose())?;
     let token = admin.issue(QueueId(7), &Scope::ALL)?.expose();
     let read = admin.issue(QueueId(7), &[Scope::TicketsRead])?.expose();
-    let router = integration_router(Organizations::new(ORIGIN, vec![org])?);
+    let router = test_server(Organizations::new(ORIGIN, vec![org])?).await;
     let bot = r#"{"platform":"dingtalk","app":"t/a","chat":"room"}"#;
     let member = r#"{"bot_id":1,"sender":"alice"}"#;
     let disable = r#"{"enabled":false}"#;
@@ -328,7 +424,7 @@ async fn project_settings_are_browser_only_and_tokens_are_project_bound() -> Tes
     let csrf = admin.csrf().to_owned();
     let queue_token = admin.issue(QueueId(7), &Scope::ALL)?.expose();
     let state = Organizations::new(ORIGIN, vec![org])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     for input in [
         "action=add_bot&queue=7&platform=wecom&app=bot&chat=room",
         "action=add_member&queue=7&id=1&sender=alice",
@@ -344,7 +440,7 @@ async fn project_settings_are_browser_only_and_tokens_are_project_bound() -> Tes
     ] {
         send(&router, form(cookie, &csrf, input)?, StatusCode::SEE_OTHER).await?;
     }
-    let html = send(&router, page(cookie).body(Body::empty())?, StatusCode::OK).await?;
+    let html = send(&router, page(cookie).body(Vec::new())?, StatusCode::OK).await?;
     for label in [
         "P1 · alpha",
         "P2 · &lt;script&gt;",
@@ -445,8 +541,8 @@ async fn project_settings_are_browser_only_and_tokens_are_project_bound() -> Tes
     Ok(())
 }
 
-fn home(cookie: &str, path: &str) -> TestResult<Request<Body>> {
-    Ok(page(cookie).uri(path).body(Body::empty())?)
+fn home(cookie: &str, path: &str) -> TestResult<Request<Vec<u8>>> {
+    Ok(page(cookie).uri(path).body(Vec::new())?)
 }
 
 #[tokio::test]
@@ -484,7 +580,7 @@ async fn home_scopes_groups_counts_and_filters_before_rendering() -> TestResult<
     })?;
     let member_cookie = org.start_member_session(member)?.expose();
     let state = Organizations::new(ORIGIN, vec![org, other])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     let admin_page = send(&router, home(cookie, "/o/1")?, StatusCode::OK).await?;
     for label in [
         "工单管理",
@@ -573,7 +669,7 @@ async fn home_scopes_groups_counts_and_filters_before_rendering() -> TestResult<
     }
     send(
         &router,
-        Request::get("/o/1").body(Body::empty())?,
+        Request::get("/o/1").body(Vec::new())?,
         StatusCode::UNAUTHORIZED,
     )
     .await?;
@@ -597,7 +693,7 @@ async fn repository_is_optional_and_only_admin_can_change_the_route() -> TestRes
     let bot = access.add_bot(Platform::WeCom, "bot", "room")?;
     let member = access.add_member(bot, "li")?;
     let user = org.start_member_session(member)?.expose();
-    let router = integration_router(Organizations::new(ORIGIN, vec![org])?);
+    let router = test_server(Organizations::new(ORIGIN, vec![org])?).await;
     let create = "action=create_project&name=office&queue=7";
     send(&router, form(cookie, &csrf, create)?, StatusCode::SEE_OTHER).await?;
     let ordinary = send(&router, home(cookie, PAGE)?, StatusCode::OK).await?;
@@ -629,19 +725,20 @@ async fn repository_is_optional_and_only_admin_can_change_the_route() -> TestRes
     let cleared = send(&router, home(cookie, PAGE)?, StatusCode::OK).await?;
     assert!(!cleared.contains("example/mobile"));
     assert!(cleared.contains("普通项目 · 队列 7"));
-    let css = router
-        .oneshot(Request::get("/assets/workspace.css").body(Body::empty())?)
-        .await?;
-    assert_eq!(css.status(), StatusCode::OK);
-    assert_eq!(css.headers()["content-type"], "text/css; charset=utf-8");
-    let policy = css.headers()["content-security-policy"].to_str()?;
+    let css = router.get("/assets/workspace.css").await;
+    css.assert_ok()
+        .assert_header("content-type", "text/css; charset=utf-8");
+    let policy = css
+        .response_headers()
+        .get_str("content-security-policy")
+        .ok_or("missing CSP")?;
     assert!(policy.contains("style-src 'self'"));
     assert!(policy.contains("default-src 'none'"));
     assert!(!policy.contains("unsafe-inline"));
     Ok(())
 }
 
-fn decision(cookie: &str, html: &str, action: &str) -> TestResult<Request<Body>> {
+fn decision(cookie: &str, html: &str, action: &str) -> TestResult<Request<Vec<u8>>> {
     let field = |name: &str| -> TestResult<&str> {
         Ok(html
             .split_once(&format!("name=\"{name}\" value=\""))
@@ -690,7 +787,7 @@ async fn browser_decisions_check_origin_csrf_self_review_assignment_and_freshnes
     let lu = org.start_member_session(executor)?.expose();
     let li_csrf = org.board(&li)?.csrf().ok_or("missing csrf")?.to_owned();
     let state = Organizations::new(ORIGIN, vec![org, other])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     let own = send(&router, home(&li, "/o/1")?, StatusCode::OK).await?;
     assert!(!own.contains("通过审查"));
     let review = send(&router, home(&chen, "/o/1")?, StatusCode::OK).await?;
@@ -813,7 +910,7 @@ async fn admin_explicitly_deploys_one_app_and_stop_revokes_old_workers() -> Test
     let member = queue.add_member(bot, "li")?;
     let user = org.start_member_session(member)?.expose();
     let state = Organizations::new(ORIGIN, vec![org, other])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     let start = "action=start_deployment&deployment=1&revision=0";
     let stop = "action=stop_deployment&deployment=1&revision=1";
     for denied in [&user, &token] {
@@ -947,7 +1044,7 @@ async fn github_projects_accept_only_a_repository_id_verified_for_the_current_or
         .save_github(20, vec![(25, "second/private".to_owned())])?;
     let csrf = a.admin(ca.expose())?.csrf().to_owned();
     let state = Organizations::new(ORIGIN, vec![a, b])?;
-    let router = integration_router(state.clone());
+    let router = test_server(state.clone()).await;
     let html = send(&router, home(ca.expose(), PAGE)?, StatusCode::OK).await?;
     assert!(html.contains("private/one"));
     assert!(!html.contains("second/private"));

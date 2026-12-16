@@ -10,12 +10,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["form", "json", "query"] }
 leptos = { version = "0.8.23", default-features = false, features = ["ssr"] }
+mime = "0.3"
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_urlencoded = "0.7"
 ticket-application = { path = "../application" }
+trillium.workspace = true
+trillium-router.workspace = true
 
 [dev-dependencies]
+http = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
-tower = { version = "0.5", features = ["util"] }
+trillium-testing.workspace = true

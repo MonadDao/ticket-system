@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 
-use axum::extract::{Form, Path, State, rejection::FormRejection};
-use axum::http::HeaderMap;
-use axum::response::{Html, IntoResponse, Redirect, Response};
 use leptos::prelude::*;
 use ticket_application::{Admin, BotId, Error, MemberId, OrgId, Platform, QueueId, Scope, TokenId};
+use trillium::{Conn, Headers};
 
 use crate::{
-    integrations::{Failure, Organizations, single},
+    Organizations,
+    http::{self, Failure, Response, single},
     page::document,
 };
 
@@ -15,7 +14,7 @@ use crate::{
 ///
 /// # Errors
 /// Rejects missing or ambiguous cookie headers.
-pub fn session_cookie(headers: &HeaderMap) -> Result<&str, Error> {
+pub fn session_cookie(headers: &Headers) -> Result<&str, Error> {
     let mut sessions = single(headers, "cookie")
         .ok_or(Error::Unauthorized)?
         .split(';')
@@ -150,16 +149,19 @@ fn settings(org: OrgId, admin: &Admin<'_>) -> String {
     document("组织集成设置", content)
 }
 
-pub(crate) async fn show(
-    State(state): State<Organizations>,
-    Path(id): Path<u64>,
-    headers: HeaderMap,
-) -> Result<Html<String>, Failure> {
-    let org = OrgId(id);
-    let page = state.with_org(org, |tenant| {
-        Ok(settings(org, &tenant.admin(session_cookie(&headers)?)?))
-    })?;
-    Ok(Html(page))
+pub(crate) async fn show(conn: Conn) -> Conn {
+    let result = (|| {
+        let org = OrgId(http::number(&conn, "org")?);
+        let state = http::state::<Organizations>(&conn)?;
+        let page = state.with_org(org, |tenant| {
+            Ok(settings(
+                org,
+                &tenant.admin(session_cookie(conn.request_headers())?)?,
+            ))
+        })?;
+        Ok(Response::html(page))
+    })();
+    Response::send(conn, result)
 }
 
 pub(crate) type Fields = BTreeMap<String, String>;
@@ -246,18 +248,21 @@ fn apply(admin: &mut Admin<'_>, mut fields: Fields) -> Result<Option<String>, Er
     Ok(None)
 }
 
-pub(crate) async fn change(
-    State(state): State<Organizations>,
-    Path(id): Path<u64>,
-    headers: HeaderMap,
-    form: Result<Form<Vec<(String, String)>>, FormRejection>,
-) -> Result<Response, Failure> {
-    if single(&headers, "origin") != Some(state.origin.as_ref()) {
+pub(crate) async fn change(mut conn: Conn) -> Conn {
+    let result = change_settings(&mut conn).await;
+    Response::send(conn, result)
+}
+
+async fn change_settings(conn: &mut Conn) -> Result<Response, Failure> {
+    let id = http::number(conn, "org")?;
+    let pairs = http::form::<Vec<(String, String)>>(conn, http::WORKSPACE_BODY_LIMIT).await;
+    let state = http::state::<Organizations>(conn)?;
+    let headers = conn.request_headers();
+    if single(headers, "origin") != Some(state.origin()) {
         return Err(Error::Forbidden.into());
     }
-    let Form(pairs) = form.map_err(|_| Error::Invalid)?;
     let mut fields = Fields::new();
-    for (key, value) in pairs {
+    for (key, value) in pairs.map_err(|_| Error::Invalid)? {
         if fields.insert(key, value).is_some() {
             return Err(Error::Invalid.into());
         }
@@ -281,7 +286,7 @@ pub(crate) async fn change(
         )
     );
     let secret = state.with_org(OrgId(id), |org| {
-        apply(&mut org.admin(session_cookie(&headers)?)?, fields)
+        apply(&mut org.admin(session_cookie(headers)?)?, fields)
     })?;
     let path = format!("/o/{id}/settings/integrations");
     if let Some(value) = secret {
@@ -293,13 +298,13 @@ pub(crate) async fn change(
                 <a href=path>"返回集成设置"</a>
             </main>
         };
-        return Ok(Html(document("保存管理 Token", page)).into_response());
+        return Ok(Response::html(document("保存管理 Token", page)));
     }
     if bot_action {
-        return Ok(Redirect::to(&format!("{path}#bots")).into_response());
+        return Ok(Response::redirect(format!("{path}#bots")));
     }
     if project_action {
-        return Ok(Redirect::to(&format!("{path}#projects")).into_response());
+        return Ok(Response::redirect(format!("{path}#projects")));
     }
-    Ok(Redirect::to(&path).into_response())
+    Ok(Response::redirect(path))
 }

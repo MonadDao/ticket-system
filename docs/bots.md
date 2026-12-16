@@ -51,6 +51,12 @@
 { "platform": "dingtalk", "corp_id": "example_corp", "robot_code": "example_robot", "client_id": "example_client", "client_secret": "replace-from-private-store" }
 ```
 
+企业微信也可使用独立的凭据文件。两个文件各包含一行对应的值，仅允许运行账号读取。
+
+```json
+{ "platform": "wecom", "bot_id_file": "/run/ticket/private/wecom-bot-id", "secret_file": "/run/ticket/private/wecom-secret" }
+```
+
 `origin` 使用浏览器实际访问的 HTTPS 来源，不带路径或末尾斜杠。服务只监听回环地址，前面应配置可信 HTTPS 反向代理，限制允许的主机名，保留浏览器 Origin。不得记录 Cookie、Authorization、原始查询串或请求体。平台的 Bot ID、App ID 或 Client ID 在同一进程中不能重复订阅。非法字段、重复应用、非回环监听或配置文件权限过宽会阻止启动。
 
 ```sh

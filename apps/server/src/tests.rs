@@ -1,11 +1,7 @@
 use super::*;
-use axum::{
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
-};
 use serde_json::json;
 use ticket_application::{DeploymentId, LinkState};
-use tower::ServiceExt;
+use trillium_testing::TestServer;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -22,16 +18,15 @@ fn config() -> serde_json::Value {
 async fn organizations_choose_only_their_own_platform_and_start_offline() -> TestResult {
     let server = Server::configure(&serde_json::to_vec(&config())?)?;
     assert_eq!(server.workers.len(), 3);
-    let router = integration_router(server.registry.clone());
+    let http = TestServer::new(server.http_app()).await;
     let names = ["first", "company/second", "corp/third"];
     for (&id, cookie) in &server.sessions {
-        let req = Request::builder()
-            .uri(format!("/o/{}/settings/integrations", id.0))
-            .header("cookie", format!("__Host-ticket={}", cookie.expose()))
-            .body(Body::empty())?;
-        let response = router.clone().oneshot(req).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let page = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        let response = http
+            .get(&format!("/o/{}/settings/integrations", id.0))
+            .with_request_header("cookie", format!("__Host-ticket={}", cookie.expose()))
+            .await;
+        response.assert_ok();
+        let page = std::str::from_utf8(response.body_bytes())?;
         assert!(!page.contains("private-"));
         assert!(!page.contains("ou_bot"));
         assert!(!page.contains(cookie.expose()));
@@ -76,5 +71,41 @@ fn duplicate_streams_unknown_fields_and_exposed_listeners_are_rejected() -> Test
         Server::configure(&serde_json::to_vec(&invalid)?),
         Err(Error::Invalid)
     ));
+    Ok(())
+}
+
+#[test]
+fn wecom_credentials_can_be_loaded_from_private_files() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let bot_path = dir.path().join("bot-id");
+    let secret_path = dir.path().join("secret");
+    for (path, bytes) in [
+        (&bot_path, &b"test-wecom-bot\n"[..]),
+        (&secret_path, &b"synthetic-secret"[..]),
+    ] {
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(bytes)?;
+    }
+    let mut value = config();
+    value["organizations"][0]["bots"][0] = json!({
+        "platform": "wecom",
+        "bot_id_file": bot_path,
+        "secret_file": secret_path
+    });
+    let config = serde_json::to_vec(&value)?;
+    let server = Server::configure(&config)?;
+    server.registry.with_org(OrgId(1), |org| {
+        let app = org.deployment(DeploymentId(1))?;
+        assert_eq!(app.app(), "test-wecom-bot");
+        assert_eq!(app.state(), LinkState::Stopped);
+        Ok(())
+    })?;
+
+    std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644))?;
+    assert!(matches!(Server::configure(&config), Err(Error::Forbidden)));
     Ok(())
 }

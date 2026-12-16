@@ -1,22 +1,16 @@
 //! Server-rendered organization home and member decisions.
-use axum::{
-    extract::{
-        Form, Path, Query, State,
-        rejection::{FormRejection, QueryRejection},
-    },
-    http::HeaderMap,
-    response::{Html, Redirect},
-};
 use leptos::prelude::*;
 use serde::Deserialize;
 use ticket_application::{
     Board, BoardGroup, BoardTask, BoardTicket, Error, MemberAction, OrgId, ProjectId, Status,
     TicketId,
 };
+use trillium::Conn;
 
 use crate::{
+    Organizations,
     admin::session_cookie,
-    integrations::{Failure, Organizations, single},
+    http::{self, Failure, Response, single},
     page::document,
     tickets::{TicketStatusBadge, status_name},
 };
@@ -48,15 +42,18 @@ fn url(org: OrgId, project: Option<u64>, status: Option<Status>) -> String {
     }
 }
 
-pub(crate) async fn show(
-    State(state): State<Organizations>,
-    Path(id): Path<u64>,
-    headers: HeaderMap,
-    filters: Result<Query<Filters>, QueryRejection>,
-) -> Result<Html<String>, Failure> {
-    let org = OrgId(id);
-    let board = state.with_org(org, |tenant| tenant.board(session_cookie(&headers)?))?;
-    let Query(filters) = filters.map_err(|_| Error::Invalid)?;
+pub(crate) async fn show(conn: Conn) -> Conn {
+    let result = show_board(&conn);
+    Response::send(conn, result)
+}
+
+fn show_board(conn: &Conn) -> Result<Response, Failure> {
+    let org = OrgId(http::number(conn, "org")?);
+    let state = http::state::<Organizations>(conn)?;
+    let board = state.with_org(org, |tenant| {
+        tenant.board(session_cookie(conn.request_headers())?)
+    })?;
+    let filters = http::query::<Filters>(conn).map_err(|_| Error::Invalid)?;
     let status = filters
         .status
         .as_deref()
@@ -73,7 +70,7 @@ pub(crate) async fn show(
             return Err(Error::NotFound.into());
         }
     }
-    Ok(Html(render(org, board, filters.project, status)))
+    Ok(Response::html(render(org, board, filters.project, status)))
 }
 
 #[derive(Deserialize)]
@@ -85,16 +82,21 @@ pub(crate) struct Decision {
     action: String,
 }
 
-pub(crate) async fn decide(
-    State(state): State<Organizations>,
-    Path((org, ticket)): Path<(u64, u64)>,
-    headers: HeaderMap,
-    decision: Result<Form<Decision>, FormRejection>,
-) -> Result<Redirect, Failure> {
-    if single(&headers, "origin") != Some(state.origin.as_ref()) {
+pub(crate) async fn decide(mut conn: Conn) -> Conn {
+    let result = decide_ticket(&mut conn).await;
+    Response::send(conn, result)
+}
+
+async fn decide_ticket(conn: &mut Conn) -> Result<Response, Failure> {
+    let org = http::number(conn, "org")?;
+    let ticket = http::number(conn, "id")?;
+    let decision = http::form::<Decision>(conn, http::WORKSPACE_BODY_LIMIT).await;
+    let state = http::state::<Organizations>(conn)?;
+    let headers = conn.request_headers();
+    if single(headers, "origin") != Some(state.origin()) {
         return Err(Error::Forbidden.into());
     }
-    let Form(form) = decision.map_err(|_| Error::Invalid)?;
+    let form = decision.map_err(|_| Error::Invalid)?;
     let action = match form.action.as_str() {
         "approve" => MemberAction::Approve,
         "reject" => MemberAction::Reject,
@@ -103,7 +105,7 @@ pub(crate) async fn decide(
     };
     state.with_org(OrgId(org), |tenant| {
         tenant.decide(
-            session_cookie(&headers)?,
+            session_cookie(headers)?,
             &form.csrf,
             TicketId(ticket),
             form.version,
@@ -111,7 +113,7 @@ pub(crate) async fn decide(
             action,
         )
     })?;
-    Ok(Redirect::to(&format!("/o/{org}#ticket-{ticket}")))
+    Ok(Response::redirect(format!("/o/{org}#ticket-{ticket}")))
 }
 
 #[derive(Clone, Copy)]

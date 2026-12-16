@@ -4,9 +4,14 @@ members = ["apps/server", "crates/*", "tools/xtask"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.92.0"
+rust-version = "1.100.1"
 license = "MIT"
 publish = false
+
+[workspace.dependencies]
+trillium = "1.5.0"
+trillium-router = "0.6.0"
+trillium-testing = { version = "0.10.2", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -6,7 +6,7 @@
 
 ## 首版架构决策
 
-采用 **Cargo workspace 模块化单体**。一个同源站点，平台管理与组织工作台共用部署，分开路由、权限凭证和数据访问入口。Axum 拥有 HTTP 路由，Leptos 将已授权的页面模型渲染为 HTML，PostgreSQL 负责事务和行隔离。先用普通链接和表单跑通主流程。复杂交互可逐个组件演进，不改变用例和授权接口。
+采用 **Cargo workspace 模块化单体**。一个同源站点，平台管理与组织工作台共用部署，分开路由、权限凭证和数据访问入口。Trillium 负责 HTTP 路由，Leptos 将已授权的页面模型渲染为 HTML。生产存储计划由 PostgreSQL 负责事务和行隔离。先用普通链接和表单跑通主流程。复杂交互可逐个组件演进，不改变用例和授权接口。
 
 | 设计入口 | 需要确定的事项 |
 | --- | --- |
@@ -25,7 +25,7 @@
 
 | 决策 | 给编程代理的明确入口 | 出错时如何发现 |
 | --- | --- | --- |
-| Axum 显式路由，Leptos 负责渲染 | 一个操作一个可搜索的用例名，表单和管理 API 调用同一用例 | HTTP 测试对照路由、身份、目标组织和预期结果 |
+| Trillium 显式路由，Leptos 负责渲染 | 一个操作一个可搜索的用例名，表单和管理 API 调用同一用例 | HTTP 测试对照路由、身份、目标组织和预期结果 |
 | SQLx + 手写 SQL 迁移 | 查询与同名用例对应，提交离线查询元数据 | 编译验证固定查询的参数与返回列，真实 PostgreSQL 验证行权限和并发语义 |
 | Rust 私有字段、不同权限类型、穷尽匹配 | 新状态或新操作在一个定义处声明，权限分支显式列举 | 编译器指出遗漏的分支，正反编译测试检查接口是否被放宽 |
 | Tailwind + Basecoat + 本地组件 | 页面调用已有组件，通过枚举选择样式，主题值集中定义 | 生产 CSS 构建后验证状态样式、键盘操作和不同角色的页面 |
@@ -68,8 +68,8 @@
 
 | 位置 | 首版选择 | 判断依据和代价 |
 | --- | --- | --- |
-| HTTP | Axum 0.8、Tokio、Tower | 用显式路由列出登录、平台和组织入口。统一处理请求体上限、超时、请求 ID、会话与 CSRF，按路由测试中间件覆盖。 |
-| 页面 | Leptos 0.8 正式版，服务端渲染 | 用 Rust 类型表达组件属性、操作和状态。首版按 HTML 表单设计，Axum 先取授权数据，组件同步渲染。相较 Askama，接受更大的依赖面和版本升级负担，换取 Rust 组件复用及后续局部交互能力。 |
+| HTTP | Trillium 1.5、Trillium Router、Tokio | 使用显式方法和路径，统一限长解析和响应头，按路由验证会话、CSRF 与操作范围。 |
+| 页面 | Leptos 0.8 正式版，服务端渲染 | 用 Rust 类型表达组件属性、操作和状态。首版按 HTML 表单设计，HTTP 处理器先取授权数据，组件同步渲染。 |
 | 样式 | Tailwind CSS 4.3、Basecoat 1.4 Vega 纯 CSS、本地 Leptos 组件 | 采用 shadcn/ui 的语义变量和组件源码管理方式。独立 CLI 构建，显式扫描 Rust 视图目录，枚举映射到完整类名。核心流程可禁用脚本验收。 |
 | 数据 | PostgreSQL 18 最新补丁版、SQLx 0.9 | 固定 SQL 用 `query!` / `query_as!`，迁移作为表结构来源。动态排序列由枚举映射，数据值参数绑定。保留可直接审查的成员范围、条件更新和事务，无需再维护 ORM 实体。 |
 | 登录 | 标准 OIDC，服务端会话存 PostgreSQL | 优先接已有身份提供方，自托管候选 Rauthy。登录与账户恢复由身份提供方处理。组织、角色、邀请和工单权限由本系统维护。 |
@@ -89,7 +89,7 @@ crates/application/      组织、成员和工单用例，定义需要原子完�
 crates/connectors/       平台长连接、状态回推和 GitHub Issue 同步
 crates/postgres/         计划接入 SQLx、连接池、事务和行级安全上下文
 crates/auth/             随机凭据与摘要验证，计划接入 OIDC
-crates/web/              Axum 处理器、页面模型和 Leptos 页面
+crates/web/              Trillium 处理器、页面模型和 Leptos 页面
 crates/web/styles/       工作台与后台共用 CSS，计划接入 Tailwind
 tools/xtask/             Rust 验证命令、工作区规则、隔离数据库运行器
 tests/postgres/          PostgreSQL 行级隔离、事务和并发契约
@@ -114,9 +114,9 @@ CI 解析 `cargo metadata --locked --format-version 1 --no-deps`，按上述方�
 
 ## HTTP 入口与故障处理
 
-- `server` 按公开静态资源、认证、平台管理、个人邀请、组织业务装配路由。用 [Tower ServiceBuilder](https://docs.rs/axum/latest/axum/middleware/index.html#ordering) 显式表达入站顺序。服务端生成请求 ID，记录脱敏追踪，应用超时、并发及请求体限制，再执行对应的会话、来源、CSRF 和授权检查。未知路由默认拒绝，错误响应也需携带安全头。验证所有提取器实际受[请求体限制](https://docs.rs/axum/latest/axum/extract/struct.DefaultBodyLimit.html)约束。
+- [服务装配](../apps/server/src/main.rs) 将响应策略、可信应用状态和 Trillium 路由放在同一处理链。响应钩子为页面、API、Webhook 和路由错误设置 CSP、禁用缓存等安全头。[请求解析](../crates/web/src/http.rs) 将管理 JSON 和组织表单限制在 8 KiB，GitHub 安装表单限制在 2 MiB。GitHub Webhook 限制在 1 MiB 并保留原始字节用于验签。中间件接口见 [Trillium Handler](https://docs.trillium.rs/trillium/trait.Handler.html)。
 - `GET /auth/login` 启动 OIDC，`GET /auth/callback` 消费一次性登录状态，`POST /auth/logout` 校验 CSRF 并撤销会话。登录回调使用专属校验逻辑。平台、组织和邀请入口共用已验证身份，分别构建所需的权限上下文。
-- [HTTP 追踪](https://docs.rs/tower-http/latest/tower_http/trace/index.html)只允许记录路由模板、方法、请求 ID、状态、耗时和稳定错误码。反向代理也须关闭原始查询串和敏感请求头记录。监控连接池等待、超时、拒绝、冲突和审计写失败次数。指标标签不含组织、用户和工单 ID。参见 [OWASP 日志实践](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)。
+- 生产 HTTP 追踪只允许记录路由模板、方法、请求 ID、状态、耗时和稳定错误码。反向代理也须关闭原始查询串和敏感请求头记录。监控连接池等待、超时、拒绝、冲突和审计写失败次数。指标标签不含组织、用户和工单 ID。参见 [OWASP 日志实践](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)。
 - 会话存储或授权查询不可用时拒绝受保护访问并返回 503。请求超时后不得推断事务已回滚。建组织用原请求标识查结果，关单重新读取资源版本。数据库迁移由单独部署步骤执行，服务账号无 DDL 权限。就绪检查验证可连接且迁移版本兼容，存活检查不返回依赖细节。
 
 ## 身份与授权
@@ -157,7 +157,7 @@ CI 解析 `cargo metadata --locked --format-version 1 --no-deps`，按上述方�
 
 使用 Edition 2024、虚拟工作区和 resolver 3，提交根 `Cargo.lock`。生效配置以[工作区清单](../Cargo.toml)为准，成员清单可参考[领域 crate](../crates/domain/Cargo.toml)。
 
-工作区声明当前最低支持的 Rust 版本（MSRV）为 1.92.0。CI 日常检查使用 1.100.1，并从 Cargo 元数据读取唯一的 MSRV，用该版本检查所有成员与目标。升级依赖如需提高 MSRV，必须同步更新根清单、CI 兼容性检查和开发环境说明。参见 [Cargo 的 rust-version 约定](https://doc.rust-lang.org/cargo/reference/rust-version.html)。
+工作区和开发工具链统一使用 Rust 1.100.1。CI 从 Cargo 元数据读取唯一的最低支持版本（MSRV），用该版本检查所有成员与目标。提高 MSRV 时，同步更新根清单、`rust-toolchain.toml`、CI 与开发环境说明。参见 [Cargo 的 rust-version 约定](https://doc.rust-lang.org/cargo/reference/rust-version.html)。
 
 每个成员都要继承以下配置。
 
@@ -191,7 +191,7 @@ workspace = true
 
 ### 约束验证记录
 
-在独立的最小 workspace 上使用本机 Rust 1.92.0 验证，样例没有关联生产依赖。
+迁移前的验证使用 Rust 1.92.0 和独立的最小 workspace。当前工作区通过 `cargo verify fast` 在固定工具链上执行 Clippy 和编译反例。
 
 | 用例 | 实测结果 |
 | --- | --- |
@@ -216,5 +216,5 @@ workspace = true
 
 ## 落地前必须验证的两项兼容性
 
-1. 当前还没有引入 SQLx。采用 SQLx 0.9.1 时，需将工作区 MSRV 从 1.92.0 提高至至少 1.94.0，并按实际锁文件复测最低版本及日常工具链。参见 [SQLx 清单](https://docs.rs/crate/sqlx/latest/source/Cargo.toml)、[Rust 发布记录](https://doc.rust-lang.org/releases.html)。
+1. 当前尚未引入 SQLx。选定版本后，按实际锁文件复测工作区最低版本及日常工具链。参见 [SQLx 清单](https://docs.rs/crate/sqlx/latest/source/Cargo.toml)、[Rust 发布记录](https://doc.rust-lang.org/releases.html)。
 2. 通用 OIDC 候选 `openidconnect 4.1.0` 要求 `rsa ^0.9.2`，RustSec 公告的修补范围从 0.10.0 开始。该公告涉及 RSA 私钥运算，单纯公钥验签不能据此判定为可利用。确定客户端前检查实际锁文件和密钥用途，优先选择已消除该依赖问题的版本。若只接 Rauthy，可单独验证其专用客户端。发布前需完成公告处置和登录、密钥轮换、注销联调。参见 [OIDC 依赖](https://docs.rs/crate/openidconnect/latest)、[RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)、[Rauthy 客户端](https://docs.rs/rauthy-client/latest/rauthy_client/)。

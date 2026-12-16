@@ -1,22 +1,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router, middleware};
-use serde_json::json;
 use ticket_application::{Error, OrgId, Organization};
+use trillium::{Conn, Handler, Method, state};
+use trillium_router::Router;
 
-use crate::{admin, api, board};
+use crate::{admin, api, board, http::Protect};
 
 /// Registry shared by the trusted chat transports and the HTTP router.
 /// Separate locks prevent a slow tenant from holding a global lock.
 #[derive(Clone)]
 pub struct Organizations {
     tenants: Arc<BTreeMap<OrgId, Mutex<Organization>>>,
-    pub(crate) origin: Arc<str>,
+    origin: Arc<str>,
 }
 
 impl Organizations {
@@ -78,102 +74,32 @@ impl Organizations {
     }
 }
 
-/// Sanitized HTTP representation of an application error.
-pub struct Failure(pub(crate) Error);
-
-impl From<Error> for Failure {
-    fn from(error: Error) -> Self {
-        Self(error)
-    }
+async fn stylesheet(conn: Conn) -> Conn {
+    conn.with_response_header("content-type", "text/css; charset=utf-8")
+        .ok(include_str!("../styles/workspace.css"))
 }
 
-impl IntoResponse for Failure {
-    fn into_response(self) -> Response {
-        let status = match self.0 {
-            Error::Unauthorized => StatusCode::UNAUTHORIZED,
-            Error::Forbidden => StatusCode::FORBIDDEN,
-            Error::NotFound => StatusCode::NOT_FOUND,
-            Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-            Error::Conflict => StatusCode::CONFLICT,
-            Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
-    }
-}
-
-pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let first = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
-}
-
-/// Apply the workspace response policy to integration routes.
-pub async fn protect(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, no-store"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_static(
-            "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        ),
-    );
-    response
-}
-
-async fn stylesheet() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../styles/workspace.css"),
-    )
-}
-
-/// Builds the cookie-authenticated workspace and separate bearer-only API routes.
-/// No public route accepts events purporting to originate from a chat platform.
-pub fn integration_router(orgs: Organizations) -> Router {
-    Router::new()
-        .route("/assets/workspace.css", get(stylesheet))
-        .route("/o/{org}", get(board::show))
-        .route("/o/{org}/tickets", get(board::show))
-        .route("/o/{org}/tickets/{id}/decision", post(board::decide))
-        .route(
-            "/o/{org}/settings/integrations",
-            get(admin::show).post(admin::change),
-        )
-        .route("/api/v1/orgs/{org}/bots", get(api::bots).post(api::add_bot))
-        .route(
-            "/api/v1/orgs/{org}/bots/{id}",
-            axum::routing::patch(api::set_bot),
-        )
-        .route(
-            "/api/v1/orgs/{org}/members",
-            get(api::members).post(api::add_member),
-        )
-        .route(
-            "/api/v1/orgs/{org}/members/{id}",
-            axum::routing::patch(api::set_member),
-        )
-        .route("/api/v1/orgs/{org}/tickets", post(api::create_ticket))
-        .route("/api/v1/orgs/{org}/tickets/{id}", get(api::ticket))
-        .route(
-            "/api/v1/orgs/{org}/tickets/{id}/close",
-            post(api::close_ticket),
-        )
-        .layer(DefaultBodyLimit::max(8192))
-        .layer(middleware::map_response(protect))
-        .with_state(orgs)
+/// Adds the workspace and bearer API to the host's router, with the same request
+/// path and response policy applied to every route.
+pub fn workspace(organizations: Organizations, router: Router) -> impl Handler {
+    let read = [Method::Get, Method::Head];
+    let router = router
+        .without_options_handling()
+        .with_method_not_allowed()
+        .any(&read, "/assets/workspace.css", stylesheet)
+        .any(&read, "/o/:org", board::show)
+        .any(&read, "/o/:org/tickets", board::show)
+        .post("/o/:org/tickets/:id/decision", board::decide)
+        .any(&read, "/o/:org/settings/integrations", admin::show)
+        .post("/o/:org/settings/integrations", admin::change)
+        .any(&read, "/api/v1/orgs/:org/bots", api::bots)
+        .post("/api/v1/orgs/:org/bots", api::add_bot)
+        .patch("/api/v1/orgs/:org/bots/:id", api::set_bot)
+        .any(&read, "/api/v1/orgs/:org/members", api::members)
+        .post("/api/v1/orgs/:org/members", api::add_member)
+        .patch("/api/v1/orgs/:org/members/:id", api::set_member)
+        .post("/api/v1/orgs/:org/tickets", api::create_ticket)
+        .any(&read, "/api/v1/orgs/:org/tickets/:id", api::ticket)
+        .post("/api/v1/orgs/:org/tickets/:id/close", api::close_ticket);
+    (Protect, state(organizations), router)
 }

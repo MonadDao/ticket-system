@@ -2,7 +2,7 @@
 
 ## 现在可以运行
 
-在仓库根目录执行。开发机和 CI 共用 [Rust 验证入口](../tools/xtask/src/main.rs)。本地用 macOS、Rust 1.92.0、rustfmt、Clippy 和 PostgreSQL 15.13 验证。CI 目标为 Linux、Rust 1.100.1、PostgreSQL 18 和 19。数据库运行器使用 Unix 套接字，须以非 root 用户执行。
+在仓库根目录执行。开发机和 CI 共用 [Rust 验证入口](../tools/xtask/src/main.rs)和 Rust 1.100.1 工具链。本地使用 macOS 和 PostgreSQL 15，CI 目标为 Linux、PostgreSQL 18 和 19。数据库运行器使用 Unix 套接字，须以非 root 用户执行。
 
 | 命令 | 范围 |
 | --- | --- |
@@ -13,7 +13,7 @@
 | `cargo verify db` | 单独执行数据库契约和双连接并发测试。无需 Docker、已有数据库或 `DATABASE_URL`。 |
 | `cargo test --locked -p ticket-domain --test close_ticket` | 只跑关单集成测试。用 `PROPTEST_CASES=4096` 增加属性测试轮数。 |
 | `cargo test --locked -p ticket-web --test ticket_heading` | 只跑 Leptos 服务端组件测试。 |
-| `cargo test --locked -p ticket-web --test integrations` | Axum 请求覆盖首页分组与计数、项目筛选、仓库绑定、成员审批、管理 API、跨组织凭据、CSRF、越权和撤销。 |
+| `cargo test --locked -p ticket-web --test integrations` | Trillium 内存 HTTP 请求覆盖首页分组与计数、项目筛选、仓库绑定、成员审批、管理 API、跨组织凭据、CSRF、越权和撤销。 |
 | `cargo test --locked -p ticket-application` | 聊天命令、权限、重复投递、过期、跨组织回执和权限类型编译反例。 |
 | `cargo test --locked -p ticket-connectors --lib github` | 检查仓库筛选、单仓库令牌约束、Webhook 签名、Issue 查重和创建失败后的人工核实。 |
 | `cargo test --locked -p ticket-server` | 验证三个组织各自只配置一个平台、无机器人组织、跨组织应用重复、配置与密钥隔离、GitHub 安装跨组织绑定、重复撤权投递与授权状态竞争。 |
@@ -35,6 +35,7 @@
 | [页面渲染](../crates/web/tests/ticket_heading.rs) | 标题被解释成 HTML、状态文字缺失、状态和样式错配。直接渲染 Leptos 组件。 |
 | [平台样例](../crates/connectors/tests/events.rs) · [聊天工单](../crates/application/tests/chat.rs) | 错误平台租户、私聊或错误 @ 对象、重复建单、越权查询、撤权后投递、其他组织同编号回执错误确认。 |
 | [管理接口](../crates/web/tests/integrations.rs) | Cookie 混用、重复认证头、跨站请求、伪造管理员、过期版本、撤销后继续使用 Token。 |
+| [HTTP 兼容性](../crates/web/tests/integrations.rs) · [正文读取](../crates/web/src/http.rs) | HEAD、405、精确路径匹配、8 KiB JSON 边界、原始字节与分块正文限长。 |
 | [租户隔离](../tests/postgres/isolation.sql) | 上下文缺失、事务提交或回滚后残留、跨组织读写及关联、审计写失败时工单未回滚。 |
 | [并发事务](../tests/postgres/concurrent.sql) 与 [结果断言](../tests/postgres/verify.sql) | 两人各自撤权导致组织失去管理员、同时关单导致重复变更或多写审计、另一组织的数据受到影响。 |
 
@@ -53,7 +54,7 @@
 
 | 接入时机 | 选择与验收 |
 | --- | --- |
-| 完整服务装配 | 沿用集成模块的 Tower `ServiceExt::oneshot` 测试，覆盖生产中间件与数据库。按[业务流程](workflows.md)维护允许与拒绝场景。 |
+| 完整服务装配 | 用 `trillium_testing::TestServer` 执行实际的处理链。接入生产存储后，用同一 HTTP 入口验证数据库副作用。按[业务流程](workflows.md)维护允许与拒绝场景。 |
 | 机器人真实连接 | 用独立测试租户检查平台授权、重连、回调重投、群成员身份、拒绝伪造来源、限流和送达确认。基于内存的样例没有覆盖网络或持久化。 |
 | SQLx 存储 | 在隔离集群内为并行测试分配独立库。[sqlx::test](https://docs.rs/sqlx/latest/sqlx/attr.test.html) 的建库连接只用于准备，业务另建受限连接池。将池大小设为一验证上下文复用，至少两个连接验证竞争。再做空库迁移、旧版升级、离线查询元数据校验。 |
 | OIDC 和会话 | [wiremock](https://docs.rs/wiremock/latest/wiremock/) 替代外部依赖，覆盖签名与密钥轮换、state 和 nonce 重放、过期、错误受众、回调失败、退出与撤权。发布前在隔离身份服务中验证真实 MFA。 |

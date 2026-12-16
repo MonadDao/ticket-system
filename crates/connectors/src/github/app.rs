@@ -13,7 +13,7 @@ use ring::{
     rand::SystemRandom,
     signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
-use rustls_pemfile::Item;
+use rustls_pki_types::pem::{self, SectionKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ticket_application::{Error, GithubRepository, IssueJob, Organization};
@@ -125,11 +125,15 @@ impl GithubApp {
         {
             return Err(Error::Invalid);
         }
-        let mut pem = private_key_pem.as_bytes();
-        let key = match rustls_pemfile::read_one(&mut pem).map_err(|_| Error::Invalid)? {
-            Some(Item::Pkcs1Key(der)) => RsaKeyPair::from_der(der.secret_pkcs1_der()),
-            Some(Item::Pkcs8Key(der)) => RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()),
-            _ => return Err(Error::Invalid),
+        let mut private_key = private_key_pem.as_bytes();
+        let key = loop {
+            break match pem::from_buf(&mut private_key).map_err(|_| Error::Invalid)? {
+                Some((SectionKind::RsaPrivateKey, der)) => RsaKeyPair::from_der(&der),
+                Some((SectionKind::PrivateKey, der)) => RsaKeyPair::from_pkcs8(&der),
+                // This section was skipped by the previous PEM reader as well.
+                Some((SectionKind::EchConfigList, _)) => continue,
+                _ => return Err(Error::Invalid),
+            };
         }
         .map_err(|_| Error::Invalid)?;
         let client = Client::builder()
