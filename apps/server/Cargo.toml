@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.10"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "1", features = ["derive"] }
