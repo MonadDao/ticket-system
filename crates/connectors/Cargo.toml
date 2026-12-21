@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 ring = "0.17.14"
 rustls-pemfile = "2.2"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
