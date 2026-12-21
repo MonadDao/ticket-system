@@ -12,5 +12,5 @@ workspace = true
 [dependencies]
 base64 = "0.22"
 getrandom = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = { version = "2.6", default-features = false }
