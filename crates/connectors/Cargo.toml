@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 ring = "0.17.14"
 rustls-pki-types = { version = "1.16", features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
