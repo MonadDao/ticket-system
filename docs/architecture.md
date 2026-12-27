@@ -1,12 +1,12 @@
 # 多组织工单系统架构评审
 
-2026-12-15 · 架构提案。[单进程联调服务](bots.md)已组装三种平台长连接、组织首页、集成设置和管理 API。真实平台验收、OIDC 和生产迁移待实现。
+[单进程联调服务](bots.md)已组装三种平台长连接、组织首页、集成设置、平台登录和管理 API。试点使用 [PostgreSQL 工单存储](workspace.md)。真实群组验收、OIDC 和生产迁移仍待完成。
 
 首版以企业微信、飞书和钉钉机器人为主要入口。平台超级管理员负责开通组织，各组织管理自己的机器人、成员、队列和 API 凭据。聊天用来建单、查进度与接收状态变化，组织后台按项目管理工单和配置，管理 API 面向外部自动化。
 
 ## 首版架构决策
 
-采用 **Cargo workspace 模块化单体**。一个同源站点，平台管理与组织工作台共用部署，分开路由、权限凭证和数据访问入口。Trillium 负责 HTTP 路由，Leptos 将已授权的页面模型渲染为 HTML。生产存储计划由 PostgreSQL 负责事务和行隔离。先用普通链接和表单跑通主流程。复杂交互可逐个组件演进，不改变用例和授权接口。
+采用 **Cargo workspace 模块化单体**。一个同源站点，平台管理与组织工作台共用部署，分开路由、权限凭证和数据访问入口。Trillium 负责 HTTP 路由，Leptos 将已授权的页面模型渲染为 HTML。PostgreSQL 负责事务和组织数据行隔离。主流程使用普通链接和表单。复杂交互可逐个组件演进，不改变用例和授权接口。
 
 | 设计入口 | 需要确定的事项 |
 | --- | --- |
@@ -40,12 +40,12 @@
 4. `postgres/src/tickets/close_ticket.rs` 在事务中读取最新权限、应用领域规则、更新版本和写审计。
 5. `apps/server/tests/close_ticket.rs` 从真实 HTTP 入口验证结果和数据库副作用。
 
-以上路径省略了库路径前的 `crates/`，描述目标分层。当前可从 [API](../crates/web/src/api.rs) 追踪到[队列授权与关单](../crates/application/src/operations.rs)、[状态转换](../crates/domain/src/tickets.rs)和[平台回推](../crates/connectors/src/lib.rs)。内存实现先验证用例，再以数据库事务替换。领域测试可独立运行。
+以上路径省略了库路径前的 `crates/`，描述目标分层。当前可从 [API](../crates/web/src/api.rs) 追踪到[队列授权与关单](../crates/application/src/operations.rs)、[状态转换](../crates/domain/src/tickets.rs)和[平台回推](../crates/connectors/src/lib.rs)。[工单数据库](workspace.md)通过组织修订号复核授权所用的状态，并在同一事务提交业务变化和审计。领域测试可独立运行。
 
 ### 代理上下文与反馈
 
 - 根 `AGENTS.md` 在脚手架落地后只放可运行命令、目录导航、参考用例和关键限制。具体接口由代码和 rustdoc 描述，权限行为由测试矩阵表达。规则变动和对应实现一起提交。代理使用锁文件对应版本的文档。
-- crate 名统一用 `ticket-*`。首个反馈用 `cargo test --locked -p ticket-domain`，权限接口用 `cargo test --locked -p ticket-application --doc`，关单集成测试用 `cargo test --locked -p ticket-server --test close_ticket`。命令在对应 crate、锁文件和测试建成后可用。CI 和本地复用相同入口，失败信息给出用例、角色、组织和实际结果。
+- crate 名统一用 `ticket-*`。首个反馈用 `cargo test --locked -p ticket-domain`，权限接口用 `cargo test --locked -p ticket-application --doc`，关单集成测试用 `cargo test --locked -p ticket-web --test integrations admin_configures_chat_then_api_closes_and_revocation_takes_effect`。CI 和本地复用相同入口，失败信息给出用例、角色、组织和实际结果。
 - 为每次并行运行分配隔离的临时数据库，迁移账号和受限应用账号分开。固定样例包含两个组织、同一用户在两边的不同角色、组织内未获队列权限的成员、无组织关系的平台管理员。测试数据使用虚构身份。代理读取的工单、附件、日志和报错按不可信输入处理，开发环境仅提供测试凭据。
 - 让测试能单独发现错误。权限预期由独立样例给出，禁止调用被测权限函数生成预期结果。CI 对新增路由要求补齐允许和拒绝用例。权限、RLS、数据迁移、认证、CI、lint 豁免及其验收用例的变更要求独立审查。合并检查由受保护的配置执行。
 
@@ -71,8 +71,8 @@
 | HTTP | Trillium 1.5、Trillium Router、Tokio | 使用显式方法和路径，统一限长解析和响应头，按路由验证会话、CSRF 与操作范围。 |
 | 页面 | Leptos 0.8 正式版，服务端渲染 | 用 Rust 类型表达组件属性、操作和状态。首版按 HTML 表单设计，HTTP 处理器先取授权数据，组件同步渲染。 |
 | 样式 | Tailwind CSS 4.3、Basecoat 1.4 Vega 纯 CSS、本地 Leptos 组件 | 采用 shadcn/ui 的语义变量和组件源码管理方式。独立 CLI 构建，显式扫描 Rust 视图目录，枚举映射到完整类名。核心流程可禁用脚本验收。 |
-| 数据 | PostgreSQL 18 最新补丁版、SQLx 0.9 | 固定 SQL 用 `query!` / `query_as!`，迁移作为表结构来源。动态排序列由枚举映射，数据值参数绑定。保留可直接审查的成员范围、条件更新和事务，无需再维护 ORM 实体。 |
-| 登录 | 标准 OIDC，服务端会话存 PostgreSQL | 优先接已有身份提供方，自托管候选 Rauthy。登录与账户恢复由身份提供方处理。组织、角色、邀请和工单权限由本系统维护。 |
+| 数据 | PostgreSQL、SQLx 0.9 | 试点使用参数绑定的 `query` 和 `query_as` 等接口，迁移作为表结构来源。通过受限角色和隔离数据库验证事务、组织隔离与审计。 |
+| 登录 | 平台本地账号及 PostgreSQL 会话，组织使用试点会话 | 平台账号用 Argon2id 验证密码。生产计划接入 OIDC 和 MFA，自托管候选 Rauthy。组织、角色、邀请和工单权限由本系统维护。 |
 
 自有应用逻辑用 Rust，样式、迁移和外部身份服务分别管理。Tailwind 是构建工具。首版不需要浏览器端 WASM。若新增实时队列或批量编辑，先在一个组件验证水合、包体、键盘交互和 CSP，再扩展范围。任何新增的 Leptos server function 都按独立 HTTP 端点登记和验权。Leptos 上游只为最新发布版提供安全更新，升级要跑完整回归。
 
@@ -87,13 +87,16 @@ apps/server/             进程入口、配置、路由装配
 crates/domain/           业务 ID、状态机、权限规则、领域错误
 crates/application/      组织、成员和工单用例，定义需要原子完成的存储操作
 crates/connectors/       平台长连接、状态回推和 GitHub Issue 同步
-crates/postgres/         计划接入 SQLx、连接池、事务和行级安全上下文
-crates/auth/             随机凭据与摘要验证，计划接入 OIDC
+crates/postgres/         SQLx、事务和行级安全上下文
+crates/postgres/migrations/  模型设置、平台管理员、平台会话与工单存储迁移
+crates/postgres/seeds/   首位平台管理员初始化
+crates/auth/             随机凭据、摘要及平台密码验证
 crates/web/              Trillium 处理器、页面模型和 Leptos 页面
-crates/web/styles/       工作台与后台共用 CSS，计划接入 Tailwind
+crates/web/src/ui/       Leptos 基础组件、表单控件、按钮和状态变体
+crates/web/styles/       Tailwind 入口、语义主题、Basecoat Vega 子集和嵌入式 CSS 产物
 tools/xtask/             Rust 验证命令、工作区规则、隔离数据库运行器
 tests/postgres/          PostgreSQL 行级隔离、事务和并发契约
-migrations/              计划存放 SQL 迁移与权限配置
+deploy/k3s/              单节点试点工作负载、镜像和数据库套接字配置
 ```
 
 依赖方向由 Cargo 清单约束。箭头指向被依赖方。
@@ -132,7 +135,7 @@ CI 解析 `cargo metadata --locked --format-version 1 --no-deps`，按上述方�
 | 聊天成员 | 在已绑定的会话内按项目授予提出人、审查人、执行人和完成通知人。无项目队列只允许建单与本人查询。 |
 | 组织管理 Token | 在授权队列内管理机器人、普通成员和非项目工单。项目 Token 只允许指定项目的建单或查询。禁止授予角色或签发凭据。 |
 
-首位平台管理员由部署方绑定已验证的 `(issuer, subject)`，强制管理员 MFA。组织角色的编辑接口只接受组织角色枚举。平台角色单独存储。使用 OIDC 授权码流程、PKCE S256、一次性 state 和 nonce，固定可信 issuer 与回调地址，校验签名、算法、受众、有效期和 nonce。服务端 HTTP 客户端关闭自动重定向。
+首位平台管理员由部署方通过[本地账号 seed](workflows.md#初始化首位平台超级管理员)创建，使用带随机盐的 Argon2id 密码哈希。平台角色单独存储，组织角色编辑接口只接受组织角色枚举。生产登录仍计划校验 MFA，OIDC 接入使用授权码流程、PKCE S256、一次性 state 和 nonce，固定可信 issuer 与回调地址，校验签名、算法、受众、有效期和 nonce。服务端 HTTP 客户端关闭自动重定向。
 
 [Better Auth](https://better-auth.com/docs/introduction) 的 [Organization 插件](https://better-auth.com/docs/plugins/organization) 可参考其邀请、成员与团队概念。直接采用会引入 TypeScript 服务与额外的权限数据归属问题。本方案把登录、MFA 和账号恢复交给 OIDC 提供方，本地保留唯一的组织权限来源。接入时按提供方文档配置可信 MFA 声明和有效时长，缺少可靠证明时禁止管理操作。
 
@@ -207,7 +210,7 @@ workspace = true
 
 ### 合并和发布条件
 
-本地执行 `cargo verify`。[GitHub Actions](../.github/workflows/verify.yml) 将快速检查和数据库测试分开运行，并配置 release 构建、公告检查和定时覆盖率报告。实际测试范围及后续扩展见[自动化测试](testing.md)。以下为完整应用的发布目标。接入 SQLx 后增加 `cargo sqlx prepare --check --workspace -- --all-targets`。
+本地执行 `cargo verify`。[GitHub Actions](../.github/workflows/verify.yml) 将快速检查和数据库测试分开运行，并配置 release 构建、公告检查和定时覆盖率报告。模型配置已接入 SQLx 参数绑定查询，由数据库作业验证真实迁移和读写。实际测试范围及后续扩展见[自动化测试](testing.md)。以下为完整应用的发布目标。
 
 - CI 单独验证工具链、成员继承和依赖方向。默认配置、实际发布配置、受支持的可选特性分开检查。覆盖部署目标和 release 专属代码。增加浏览器构建时，单独检查 WASM 目标和依赖树。静态检查和单元测试离线读取提交的 SQLx 元数据，SQLx 校验使用迁移后的临时 PostgreSQL。
 - 当前 CI 配置用 [cargo-audit](https://github.com/RustSec/rustsec/tree/main/cargo-audit) 检查公告。后续用 [cargo-deny](https://embarkstudios.github.io/cargo-deny/) 管理来源和许可证，必要时用 [cargo-vet](https://mozilla.github.io/cargo-vet/) 记录人工审查。复核锁文件、新增过程宏及构建脚本。安全例外须有受影响路径分析、责任人和到期时间。
@@ -216,5 +219,5 @@ workspace = true
 
 ## 落地前必须验证的两项兼容性
 
-1. 当前尚未引入 SQLx。选定版本后，按实际锁文件复测工作区最低版本及日常工具链。参见 [SQLx 清单](https://docs.rs/crate/sqlx/latest/source/Cargo.toml)、[Rust 发布记录](https://doc.rust-lang.org/releases.html)。
+1. 模型配置使用 SQLx 0.9。升级时，按实际锁文件复测工作区最低版本及日常工具链。参见 [SQLx 清单](https://docs.rs/crate/sqlx/latest/source/Cargo.toml)、[Rust 发布记录](https://doc.rust-lang.org/releases.html)。
 2. 通用 OIDC 候选 `openidconnect 4.1.0` 要求 `rsa ^0.9.2`，RustSec 公告的修补范围从 0.10.0 开始。该公告涉及 RSA 私钥运算，单纯公钥验签不能据此判定为可利用。确定客户端前检查实际锁文件和密钥用途，优先选择已消除该依赖问题的版本。若只接 Rauthy，可单独验证其专用客户端。发布前需完成公告处置和登录、密钥轮换、注销联调。参见 [OIDC 依赖](https://docs.rs/crate/openidconnect/latest)、[RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)、[Rauthy 客户端](https://docs.rs/rauthy-client/latest/rauthy_client/)。

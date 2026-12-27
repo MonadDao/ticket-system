@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 mod policy;
 mod postgres;
 mod scripts;
+mod styles;
 
 fn main() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -21,7 +22,9 @@ fn main() -> Result<()> {
         (Some(mode), None) if mode == "fast" => fast(),
         (Some(mode), None) if mode == "db" => postgres::verify(),
         (Some(mode), None) if mode == "scripts" => scripts::verify(),
-        _ => bail!("usage: cargo verify [fast|db|scripts]"),
+        (Some(mode), None) if mode == "styles" => styles::build(),
+        (Some(mode), None) if mode == "styles-check" => styles::verify(),
+        _ => bail!("usage: cargo verify [fast|db|scripts|styles|styles-check]"),
     }
 }
 

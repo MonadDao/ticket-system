@@ -11,6 +11,7 @@
 - **保持职责清晰。** `domain` 负责纯业务规则，`application` 编排授权和用例，`postgres` 实现事务与存储，`auth` 验证身份，`web` 处理 HTTP 和渲染，`server` 组装依赖。领域层禁止依赖框架，页面禁止直连数据库。
 - **保持修改可追踪。** 同一用例在各层使用相同名称，例如 `close_ticket`。复用已有组件与规则。避免为假设中的需求增加抽象、依赖或代码生成。
 - **按组件组织网页。** Trillium 负责 HTTP，Leptos 负责渲染。HTTP 入口使用 `crates/web/src/http.rs` 的限长解析与响应策略。页面用本地组件与语义变量，枚举映射到完整的 Tailwind 类名。引入外部组件前审查来源、许可、脚本和依赖。核心流程保留无脚本路径。
+- **复用组件和主题。** 优先组合 `crates/web/src/ui`、`layouts.rs` 与业务组件。颜色和明暗主题集中在 `crates/web/styles/theme.css`。禁止页面内联样式、外部 CDN 和动态拼接工具类。修改页面或样式时运行 `cargo verify styles` 和 `cargo verify styles-check`，随源码提交生成的 CSS，禁止手改产物。
 
 ## Rust 硬性约束
 

@@ -9,3 +9,10 @@
 *.pfx
 ticket-server.private.json
 *.admin-session
+/deploy/k3s/ticket-server
+/deploy/k3s/credentials/
+/deploy/k3s/config.json
+workspace-database-url
+model-database-url
+model-key
+platform-database-url

@@ -1,0 +1,13 @@
+[Unit]
+Description=Ticket System local PostgreSQL socket
+
+[Socket]
+ListenStream=/run/ticket-system-postgres/.s.PGSQL.5432
+SocketUser=10001
+SocketGroup=10001
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

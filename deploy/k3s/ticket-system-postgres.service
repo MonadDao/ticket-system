@@ -1,0 +1,12 @@
+[Unit]
+Description=Forward the Ticket System socket to shared PostgreSQL
+
+[Service]
+EnvironmentFile=/etc/ticket-system-postgres.env
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd ${POSTGRES_UPSTREAM}
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET

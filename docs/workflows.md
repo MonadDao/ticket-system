@@ -1,6 +1,6 @@
 # 组织开通与工单流程
 
-2026-12-15 · [架构提案](architecture.md) 的实施设计。[机器人和管理 API](integrations.md) 已有进程内路由与应用用例。[组织首页](projects.md#组织首页)已有进程内列表、筛选和成员审批。账号、开通、独立详情页和生产表仍在规划。回归见[自动化测试](testing.md)。
+[架构提案](architecture.md) 的实施设计。平台管理员可登录并查看组织目录。[机器人和管理 API](integrations.md) 与[组织首页](projects.md#组织首页)共用 [PostgreSQL 工单存储](workspace.md)。正式成员登录、组织开通和独立详情页仍在规划。回归见[自动化测试](testing.md)。
 
 ## 首版业务假设
 
@@ -13,9 +13,13 @@
 
 | 已实现入口 | 必要条件和结果 |
 | --- | --- |
-| `GET /o/{org}`、`GET /o/{org}/tickets` | 组织管理员查看本组织全部工单，成员仅查看参与的工单。支持项目与状态筛选。 |
+| `GET /o/{org}`、`GET /o/{org}/tickets` | 组织管理员查看本组织全部工单，成员仅查看参与的工单。支持项目与状态筛选，`?ticket=12` 展开可见的 #12 和相关任务。 |
+| `POST /o/{org}/tickets/{id}/relations` | 组织管理员添加或解除[任务关联](projects.md#任务关联)。校验来源、会话、CSRF、两端工单及关联版本，成功后 303 返回展开的工单。 |
 | `POST /o/{org}/tickets/{id}/decision` | 成员审查、驳回或完成。复核项目角色、工单版本与指派配置版本。成功后 303 到首页对应工单。 |
 | `GET /o/{org}/settings/integrations`、`POST /o/{org}/settings/integrations` | 本组织管理员配置项目、群、成员和管理 Token。 |
+| `GET /o/{org}/settings/integrations/api`、`GET /o/{org}/settings/integrations/api/openapi.json` | 本组织管理员查看管理 API 文档或下载 OpenAPI JSON。 |
+| `GET /o/{org}/sign-in`、`POST /o/{org}/sign-in` | 仅为显式启用的本机试点交换私有的一次性组织会话码。 |
+| `GET /platform/login`、`POST /platform/login`、`POST /platform/logout`、`GET /platform/organizations` | 可选的试点平台密码登录与组织目录，使用独立的平台会话。 |
 | [GitHub 授权与 Webhook](github.md) | 由组织管理员发起授权，GitHub Webhook 通过签名校验后处理撤权。 |
 | [管理 API](integrations.md#http-接口) | 依据管理 Token 的组织、队列和显式权限执行操作。 |
 
@@ -23,7 +27,7 @@
 
 | 入口 | 用例 | 必要条件和结果 |
 | --- | --- | --- |
-| `GET /platform/organizations`、`GET /platform/organizations/new` | `list_organizations`、`new_organization` | 平台管理员且已满足 MFA。只返回开通所需的组织目录和表单数据。 |
+| `GET /platform/organizations/new` | `new_organization` | 平台管理员且已满足 MFA。只返回开通所需的表单数据。 |
 | `POST /platform/organizations` | `create_organization` | 平台管理员，接收名称、目标账号 ID 与请求标识。成功后 303 到开通详情。 |
 | `GET /platform/organizations/{org_id}` | `get_provisioning` | 平台管理员，只见开通状态。 |
 | `POST /platform/organizations/{org_id}/invitation/replace` | `replace_invitation` | 仅待激活的组织可操作。锁定组织，废止旧邀请并签发新邀请，记录变更。 |
@@ -54,6 +58,31 @@
 | 审计 | `platform_events`、`org_events` | 分别记录操作者、动作、目标、请求 ID、时间和必要的变更摘要。运行账号无更新和删除权限，禁止附带正文、令牌和完整表单。 |
 
 应用按用途持有开通、会话和组织业务的受限存储接口。开通入口只能执行指定的组织和首任管理员操作，不授予其工单读取权。对尚无成员身份的用户，使用按本人身份查询和领取邀请的独立入口，不能通过临时伪造 `OrgMember` 绕过检查。迁移账号不进入运行时。
+
+### 初始化首位平台超级管理员
+
+先确认 PostgreSQL 集群中已创建无登录角色 `ticket_model_app`。即使试点未启用模型设置，平台管理员和会话迁移也会显式撤销该角色的访问权。新集群可由部署方执行 `CREATE ROLE ticket_model_app NOLOGIN`。已有该角色时直接复用。
+
+由迁移账号在事务中应用[平台管理员迁移](../crates/postgres/migrations/0002_platform_admin.sql)后，用本地账号引导首位超管。部署方生成独立的随机初始密码，写入仅本人可读的私有文件。哈希命令读取该文件，生成带随机盐的 Argon2id 哈希。数据库只保存用户名和哈希。
+
+用部署账号连接工单系统数据库。设好 `TICKET_PLATFORM_ADMIN_PASSWORD_FILE` 后，使用以下方式将哈希直接交给 seed。
+
+```sh
+admin_hash=$(cargo run --quiet --locked -p ticket-server -- --hash-platform-admin-password) &&
+  TICKET_PLATFORM_ADMIN_USERNAME=admin TICKET_PLATFORM_ADMIN_HASH="$admin_hash" \
+  psql -X -f crates/postgres/seeds/first_platform_admin.sql
+unset admin_hash
+```
+
+Seed 将账号与审计写入同一事务。相同用户名重复执行保留原密码。其他用户名或已撤销的授权会拒绝重新 seed。运行模型的数据库角色无权读取或写入平台账号。
+
+### 平台网页登录
+
+1. 部署方创建 `ticket_platform_web` 无登录角色。创建专用登录角色继承它，禁止继承数据库所有者和 `ticket_model_app`。由迁移账号在事务内应用[平台会话迁移](../crates/postgres/migrations/0003_platform_sessions.sql)。
+2. 在私有文件中提供平台专用连接串，以 `TICKET_PLATFORM_DATABASE_URL_FILE` 指定路径。通过与 `origin` 一致的可信 HTTPS 入口打开 `/platform/login`，使用已 seed 的用户名和密码进入组织目录。
+3. 平台会话有效期 30 分钟，使用独立的 `__Host-ticket-platform` Cookie。退出、修改账号凭据或撤权使旧会话失效。每个试点进程每分钟最多处理 12 次登录尝试，同时最多执行 2 次密码校验。
+
+试点目录列出已配置的组织编号和名称。生产 MFA、组织开通和首任管理员邀请仍待接入。
 
 ### 路径一 · 从开通到生效
 

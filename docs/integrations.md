@@ -16,7 +16,7 @@
 4. 集成服务用具有 `tickets:read` 和 `tickets:close` 的 Token 读取工单，再提交当前版本关单。审计记录 Token 编号。已关闭或版本过期返回 409。
 5. 状态变化产生一条待发通知。原连接生成 `工单 #1 · 已关闭` 的平台请求体。成功确认后移除待发通知。群里不回显标题、描述、人员信息和凭据。
 
-**当前实现边界**　以上流程可以用进程内 [HTTP 测试](../crates/web/tests/integrations.rs) 和[平台样例](../crates/connectors/tests/events.rs) 分段复现。[参考服务](../apps/server/src/main.rs)可在回环地址运行管理后台和三个平台的长连接任务。尚未在真实群组测试。组织、会话、Token 摘要、工单、审计、去重记录和通知都在内存中，重启后不保留。现有 PostgreSQL 测试独立验证数据库约束。
+**当前实现边界**　以上流程可以用进程内 [HTTP 测试](../crates/web/tests/integrations.rs) 和[平台样例](../crates/connectors/tests/events.rs) 分段复现。[参考服务](../apps/server/src/main.rs)可在回环地址运行管理后台和三个平台的长连接任务。尚未在真实群组测试。群绑定、成员、Token 摘要、工单、关联、审计、去重记录和通知已接入[工单数据库](workspace.md)。重启后组织浏览器会话失效，管理 Token 沿用原有效期与撤权状态。
 
 ## 平台配置
 
@@ -42,7 +42,9 @@
 
 ### HTTP 接口
 
-[路由](../crates/web/src/integrations.rs) 统一前缀为 `/api/v1/orgs/{org}`。JSON 写入使用 `Content-Type: application/json`。请求体上限 8 KiB。以下 ID 为示例。
+组织管理员从「工单管理 → API 与 Token」创建或撤销 Token，并打开接口参考 `/o/{org}/settings/integrations/api`。该页可下载 OpenAPI 3.1 JSON，路径为 `/o/{org}/settings/integrations/api/openapi.json`。下载文件可导入 API 客户端，调用时通过请求头单独配置 Bearer Token。文档包含当前服务地址、路径参数、请求与响应结构以及每项操作的权限，且仅接受本组织管理员网页登录会话。
+
+[路由](../crates/web/src/api.rs) 统一前缀为 `/api/v1/orgs/{org}`。JSON 写入使用 `Content-Type: application/json`。请求体上限 8 KiB。以下 ID 为示例。
 
 | 请求 | 所需权限 | 请求体或结果 |
 | --- | --- | --- |
@@ -53,7 +55,7 @@
 | `POST /members` | `members:write` | `{"bot_id":1,"sender":"alice"}` |
 | `PATCH /members/1` | `members:write` | `{"enabled":false}`，传 true 恢复 |
 | `POST /tickets` | `tickets:create` | `{"title":"打印机离线"}`，由当前 Token 建单，不伪造群聊来源 |
-| `GET /tickets/1` | `tickets:read` | `{"id":1,"title":"打印机离线","status":"open","version":1}` |
+| `GET /tickets/1` | `tickets:read` | `{"id":1,"title":"打印机离线","status":"open","version":1,"project_id":null,"issue_number":null}` |
 | `POST /tickets/1/close` | `tickets:close` | `{"version":1}`，仅由聊天发起的工单有原群回推目的地 |
 
 创建返回 201 和编号，更新及关单成功返回 204。业务错误包括凭据无效或已撤销 401、权限不足 403、对象不可见 404、冲突 409、输入无效 422、内部状态不可用 503。

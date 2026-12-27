@@ -1,6 +1,6 @@
 # 工单系统协作规范
 
-日常修改先读 [AGENTS.md](AGENTS.md) 和相关用例。按[测试说明](docs/testing.md)运行受影响的测试，提交前运行 `cargo verify`。修改脚本、验证工具或 GitHub 工作流时，另运行 `cargo verify scripts`。CI 将两类检查分开运行，让日常 Rust 开发不依赖脚本检查工具。
+日常修改先读 [AGENTS.md](AGENTS.md) 和相关用例。按[测试说明](docs/testing.md)运行受影响的测试，提交前运行 `cargo verify`。修改脚本、验证工具或 GitHub 工作流时，另运行 `cargo verify scripts`。修改页面、组件或主题时，按[组件文档](docs/web.md)准备 Tailwind CLI，运行 `cargo verify styles` 和 `cargo verify styles-check`，将样式产物随源码一起提交。
 
 ## 脚本
 

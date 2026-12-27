@@ -52,6 +52,16 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Rebuild Tailwind CSS and check the embedded bundle
+        run: |
+          set -euo pipefail
+          export TICKET_TAILWINDCSS="$RUNNER_TEMP/tailwindcss"
+          curl --proto '=https' --fail --silent --show-error --location --max-time 180 \
+            --output "$TICKET_TAILWINDCSS" \
+            https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.5/tailwindcss-linux-x64
+          printf '%s  %s\n' e47695cee3f0d90623a91f3939b08bdee610eb5ad99340adff9d4145b284d6cc "$TICKET_TAILWINDCSS" | sha256sum --check --strict
+          chmod 0755 "$TICKET_TAILWINDCSS"
+          cargo verify styles-check
       - run: cargo verify fast
       - run: cargo build --workspace --locked --release
       - name: Check the minimum Rust version declared by the workspace
