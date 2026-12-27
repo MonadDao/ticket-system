@@ -80,6 +80,20 @@ fn require(matched: bool) -> Result<(), Error> {
     }
 }
 
+fn wecom_command(text: &str) -> &str {
+    // The display mention is syntax. The authenticated connection and
+    // envelope identify the app, group and sender.
+    let text = text.trim_start();
+    if let Some((name, command)) = text
+        .strip_prefix('@')
+        .and_then(|mention| mention.split_once(char::is_whitespace))
+        && !name.is_empty()
+    {
+        return command.trim_start();
+    }
+    text
+}
+
 impl<'a> Installation<'a> {
     /// Binds the trusted connection to its configured organization.
     #[must_use]
@@ -108,18 +122,23 @@ impl<'a> Installation<'a> {
     /// Rejects unknown formats, non-mentions, foreign installations, unbound
     /// users and unauthorized commands. No raw provider errors are returned.
     pub fn receive(&self, org: &mut Organization, bytes: &[u8]) -> Result<Reply, Error> {
-        self.dispatch(org, bytes).map(|(reply, _)| reply)
+        self.dispatch(org.id(), bytes, |input| org.receive(input))
     }
 
-    fn dispatch(&self, org: &mut Organization, bytes: &[u8]) -> Result<(Reply, String), Error> {
-        require(org.id() == self.org)?;
+    fn dispatch<T>(
+        &self,
+        org: OrgId,
+        bytes: &[u8],
+        mut handle_event: impl FnMut(Incoming<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        require(org == self.org)?;
         if bytes.len() > 64 * 1024 {
             return Err(Error::Invalid);
         }
         let data: Value = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
         let (platform, app) = self.identity();
         let mut handle = |chat: &str, sender: &str, message: &str, text: &str| {
-            let reply = org.receive(Incoming {
+            handle_event(Incoming {
                 platform,
                 app: &app,
                 chat,
@@ -127,8 +146,7 @@ impl<'a> Installation<'a> {
                 message,
                 text,
                 mentioned: true,
-            })?;
-            Ok((reply, chat.to_owned()))
+            })
         };
         match self.connection {
             Connection::WeComMentions { bot_id } => {
@@ -144,7 +162,7 @@ impl<'a> Installation<'a> {
                     field(&data, "/body/chatid")?,
                     sender,
                     field(&data, "/body/msgid")?,
-                    field(&data, "/body/text/content")?,
+                    wecom_command(field(&data, "/body/text/content")?),
                 )
             }
             Connection::DingTalk {

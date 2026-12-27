@@ -40,6 +40,77 @@ fn fixture() -> Result<(Organization, String), Error> {
 }
 
 #[test]
+fn relations_are_direct_symmetric_and_independent_of_ticket_workflows() -> Result<(), Error> {
+    use ticket_application::{Actor, RelationAction, Status};
+
+    let (mut org, cookie) = fixture()?;
+    let a = org.receive(msg("alice", "a", "建单 P1 导出接口"))?.ticket;
+    let b = org.receive(msg("cora", "b", "建单 P2 导出页面"))?.ticket;
+    let c = org.receive(msg("alice", "c", "建单 P1 下载鉴权"))?.ticket;
+    let before = org.audit().len();
+    let mut admin = org.admin(&cookie)?;
+    assert_eq!(
+        admin.change_relation(a, a, 0, RelationAction::Link),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        admin.change_relation(a, TicketId(99), 0, RelationAction::Link),
+        Err(Error::NotFound)
+    );
+    admin.change_relation(a, b, 0, RelationAction::Link)?;
+    admin.change_relation(b, a, 0, RelationAction::Link)?;
+    assert_eq!(
+        admin.change_relation(a, c, 0, RelationAction::Link),
+        Err(Error::Conflict)
+    );
+    admin.change_relation(a, c, 1, RelationAction::Link)?;
+    assert_eq!(admin.relation_revision(a)?, 2);
+    assert_eq!(admin.relation_revision(b)?, 1);
+    let events = &org.audit()[before..];
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].actor, Actor::Admin);
+    assert_eq!(events[0].action, "ticket.link");
+    assert_eq!(events[0].target, a.0);
+    assert_eq!(events[0].related_ticket, Some(b));
+    assert_eq!(events[0].project, Some(ProjectId(1)));
+
+    let board = org.board(&cookie)?;
+    let tickets = board.groups.values().flat_map(|g| &g.tickets);
+    for row in tickets {
+        assert_eq!(row.version, 1);
+        assert_eq!(row.status, Status::PendingReview);
+        let linked: Vec<_> = row.related.iter().map(|t| t.id).collect();
+        assert_eq!(linked, if row.id == a { vec![c, b] } else { vec![a] });
+    }
+    org.receive(msg("ben", "reject", "驳回 #1"))?;
+    let board = org.board(&cookie)?;
+    let second = &board.groups[&Some(ProjectId(2))].tickets[0];
+    assert_eq!(second.status, Status::PendingReview);
+    assert_eq!(second.related[0].status, Status::Rejected);
+    assert_eq!(second.related[0].project.as_deref(), Some("设备"));
+
+    let before = org.audit().len();
+    let mut admin = org.admin(&cookie)?;
+    admin.change_relation(b, a, 1, RelationAction::Unlink)?;
+    admin.change_relation(a, b, 2, RelationAction::Unlink)?;
+    assert_eq!(
+        admin.change_relation(a, b, 0, RelationAction::Link),
+        Err(Error::Conflict)
+    );
+    assert_eq!(admin.relation_revision(a)?, 3);
+    assert_eq!(admin.relation_revision(b)?, 2);
+    assert_eq!(org.audit().len(), before + 1);
+    assert_eq!(org.audit()[before].action, "ticket.unlink");
+    let board = org.board(&cookie)?;
+    let second = &board.groups[&Some(ProjectId(2))].tickets[0];
+    assert!(second.related.is_empty());
+    let first = &board.groups[&Some(ProjectId(1))].tickets[1];
+    assert_eq!(first.related.len(), 1);
+    assert_eq!(first.related[0].id, c);
+    Ok(())
+}
+
+#[test]
 fn same_group_multiple_projects_and_no_self_review() -> Result<(), Error> {
     let (mut org, cookie) = fixture()?;
     let mut admin = org.admin(&cookie)?;

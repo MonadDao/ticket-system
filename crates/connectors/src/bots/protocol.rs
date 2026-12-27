@@ -8,14 +8,17 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::{field, require};
 
+use super::gateway::DeliveryStatus;
+
 pub(super) const TOPIC: &str = "/v1.0/im/bot/messages/get";
 pub(super) const LIMIT: usize = 64 * 1024;
 
 pub(super) enum Packet {
     Event(Vec<u8>, Option<Message>),
     Send(Message),
-    Receipt(String),
+    Receipt(String, DeliveryStatus),
     Alive,
+    ProviderEvent,
     Ignore,
 }
 
@@ -23,9 +26,9 @@ pub(super) fn text(data: Value) -> Message {
     Message::Text(data.to_string().into())
 }
 
-pub(super) fn heartbeat(platform: Platform, service: i32) -> Message {
+pub(super) fn heartbeat(platform: Platform, service: i32, id: &str) -> Message {
     match platform {
-        Platform::WeCom => text(json!({"cmd":"ping","headers":{"req_id":"ping"}})),
+        Platform::WeCom => text(json!({"cmd":"ping","headers":{"req_id":id}})),
         Platform::DingTalk => Message::Ping(Default::default()),
         Platform::Feishu => Frame {
             service,
@@ -48,10 +51,18 @@ pub(super) fn wecom(data: &[u8]) -> Result<Packet, Error> {
         {
             Err(Error::Unavailable)
         }
+        Some("aibot_event_callback") => Ok(Packet::ProviderEvent),
         Some(_) => Ok(Packet::Ignore),
         None => {
-            require(v["errcode"] == 0)?;
-            Ok(Packet::Receipt(field(&v, "/headers/req_id")?.to_owned()))
+            let status = match v["errcode"].as_i64().ok_or(Error::Invalid)? {
+                0 => DeliveryStatus::Accepted,
+                -1 | 45009 => DeliveryStatus::Retry,
+                _ => DeliveryStatus::Rejected,
+            };
+            Ok(Packet::Receipt(
+                field(&v, "/headers/req_id")?.to_owned(),
+                status,
+            ))
         }
     }
 }
@@ -228,10 +239,18 @@ mod tests {
     }
 
     #[test]
-    fn stale_messages_and_failed_wecom_receipts_are_rejected() {
+    fn stale_messages_and_delivery_results_are_distinguished() -> Result<(), Error> {
         assert!(!fresh(Platform::DingTalk, br#"{"createAt":0}"#));
         assert!(!fresh(Platform::Feishu, br#"{}"#));
         assert!(!fresh(Platform::WeCom, br#"{"body":{"create_time":1}}"#));
-        assert!(wecom(br#"{"headers":{"req_id":"subscribe"},"errcode":40014}"#).is_err());
+        assert!(matches!(
+            wecom(br#"{"headers":{"req_id":"send-1"},"errcode":40014}"#)?,
+            Packet::Receipt(id, DeliveryStatus::Rejected) if id == "send-1"
+        ));
+        assert!(matches!(
+            wecom(br#"{"headers":{"req_id":"send-2"},"errcode":45009}"#)?,
+            Packet::Receipt(id, DeliveryStatus::Retry) if id == "send-2"
+        ));
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Credential exchange and provider-specific delivery. No destination comes from a group message.
 use std::time::{Duration, Instant};
 
-use reqwest::{Client, RequestBuilder, Url};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use serde_json::{Value, json};
 use ticket_application::{Error, Platform};
 
@@ -30,6 +30,13 @@ pub(super) struct Token {
     expires: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeliveryStatus {
+    Accepted,
+    Rejected,
+    Retry,
+}
+
 impl Token {
     pub(super) fn expired(&self) -> bool {
         Instant::now() >= self.expires
@@ -48,10 +55,14 @@ pub(super) fn client() -> Result<Client, Error> {
 }
 
 async fn request(request: RequestBuilder) -> Result<Value, Error> {
-    let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
+    let response = request.send().await.map_err(|_| Error::Unavailable)?;
     if !response.status().is_success() {
         return Err(Error::Unavailable);
     }
+    decode(response).await
+}
+
+async fn decode(mut response: Response) -> Result<Value, Error> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
         if bytes.len() + chunk.len() > protocol::LIMIT {
@@ -191,7 +202,7 @@ pub(super) async fn send(
     token: &Token,
     direct: bool,
     body: &Value,
-) -> Result<(), Error> {
+) -> Result<DeliveryStatus, Error> {
     let builder = match platform {
         Platform::WeCom => return Err(Error::Invalid),
         Platform::Feishu => client
@@ -201,23 +212,44 @@ pub(super) async fn send(
             .post(if direct { DING_DIRECT } else { DING_GROUP })
             .header("x-acs-dingtalk-access-token", &token.secret),
     };
-    let result = request(builder.json(body)).await?;
-    confirmed(platform, &result)
+    let response = builder
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    match response.status() {
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED => {
+            Ok(DeliveryStatus::Retry)
+        }
+        status if status.is_client_error() => Ok(DeliveryStatus::Rejected),
+        status if status.is_success() => delivery_status(platform, &decode(response).await?),
+        _ => Err(Error::Unavailable),
+    }
 }
 
-fn confirmed(platform: Platform, data: &Value) -> Result<(), Error> {
+fn delivery_status(platform: Platform, data: &Value) -> Result<DeliveryStatus, Error> {
     match platform {
         Platform::WeCom => Err(Error::Invalid),
-        Platform::Feishu => require(data["code"] == 0 && field(data, "/data/message_id").is_ok()),
-        Platform::DingTalk => require(
-            field(data, "/processQueryKey").is_ok()
-                && ["invalidStaffIdList", "flowControlledStaffIdList"]
-                    .iter()
-                    .all(|k| {
-                        data.get(k)
-                            .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
-                    }),
-        ),
+        Platform::Feishu => match data["code"].as_i64() {
+            Some(0) => field(data, "/data/message_id").map(|_| DeliveryStatus::Accepted),
+            Some(230020 | 99991400 | 99991663 | 99991664 | 99991665) => Ok(DeliveryStatus::Retry),
+            Some(_) => Ok(DeliveryStatus::Rejected),
+            None => Err(Error::Invalid),
+        },
+        Platform::DingTalk => {
+            let listed = |key| match data.get(key) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Array(items)) => Ok(!items.is_empty()),
+                Some(_) => Err(Error::Invalid),
+            };
+            if listed("invalidStaffIdList")? {
+                return Ok(DeliveryStatus::Rejected);
+            }
+            if listed("flowControlledStaffIdList")? {
+                return Ok(DeliveryStatus::Retry);
+            }
+            field(data, "/processQueryKey").map(|_| DeliveryStatus::Accepted)
+        }
     }
 }
 
@@ -255,21 +287,27 @@ mod tests {
 
     #[test]
     fn an_http_success_alone_does_not_consume_a_receipt() {
-        assert!(confirmed(Platform::Feishu, &json!({"code":0})).is_err());
-        assert!(
-            confirmed(
+        assert!(delivery_status(Platform::Feishu, &json!({"code":0})).is_err());
+        assert_eq!(
+            delivery_status(
                 Platform::Feishu,
                 &json!({"code":0,"data":{"message_id":"m"}})
-            )
-            .is_ok()
+            ),
+            Ok(DeliveryStatus::Accepted)
         );
-        assert!(
-            confirmed(
+        assert_eq!(
+            delivery_status(
                 Platform::DingTalk,
                 &json!({"processQueryKey":"m","invalidStaffIdList":["a"]})
-            )
-            .is_err()
+            ),
+            Ok(DeliveryStatus::Rejected)
         );
-        assert!(confirmed(Platform::DingTalk, &json!({"processQueryKey":"m"})).is_ok());
+        assert_eq!(
+            delivery_status(
+                Platform::DingTalk,
+                &json!({"flowControlledStaffIdList":["a"]})
+            ),
+            Ok(DeliveryStatus::Retry)
+        );
     }
 }

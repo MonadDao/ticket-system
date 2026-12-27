@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use ticket_auth::{Secret, Verifier};
 
 use crate::{Actor, Error, Organization, ProjectId, QueueId, TokenId, next_id};
 
 /// Independent delegations. There is deliberately no role or token management scope.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     /// Inspect tickets in the specified queue.
     TicketsRead,
@@ -62,6 +64,7 @@ pub struct TokenInfo {
     /// Explicit grants.
     pub scopes: BTreeSet<Scope>,
     expires: Instant,
+    expires_at: SystemTime,
     revoked: bool,
 }
 
@@ -69,13 +72,81 @@ impl TokenInfo {
     /// False at and beyond the expiration instant or after revocation.
     #[must_use]
     pub fn active(&self) -> bool {
-        !self.revoked && Instant::now() < self.expires
+        !self.revoked && Instant::now() < self.expires && SystemTime::now() < self.expires_at
     }
 }
 
 pub(super) struct Token {
     pub(super) info: TokenInfo,
     verifier: Verifier,
+}
+
+const TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 86400);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredToken {
+    id: TokenId,
+    queue: QueueId,
+    // An absent field must never turn a project credential into a queue credential.
+    #[serde(deserialize_with = "Option::deserialize")]
+    project: Option<ProjectId>,
+    scopes: BTreeSet<Scope>,
+    expires_at: SystemTime,
+    revoked: bool,
+    digest: [u8; 32],
+}
+
+impl Token {
+    pub(super) fn stored(&self) -> StoredToken {
+        StoredToken {
+            id: self.info.id,
+            queue: self.info.queue,
+            project: self.info.project,
+            scopes: self.info.scopes.clone(),
+            expires_at: self.info.expires_at,
+            revoked: self.info.revoked,
+            digest: self.verifier.digest(),
+        }
+    }
+}
+
+impl StoredToken {
+    pub(super) fn restore(self, org: &Organization) -> Result<Token, Error> {
+        let remaining = self
+            .expires_at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        if self.id != TokenId(next_id(org.tokens.len())?)
+            || self.scopes.is_empty()
+            || !org.queues.contains(&self.queue)
+            || remaining > TOKEN_LIFETIME
+        {
+            return Err(Error::Invalid);
+        }
+        if let Some(id) = self.project
+            && (org.projects.get(&id).is_none_or(|p| p.queue != self.queue)
+                || !self.scopes.iter().all(project_scope))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Token {
+            info: TokenInfo {
+                id: self.id,
+                queue: self.queue,
+                project: self.project,
+                scopes: self.scopes,
+                expires: Instant::now() + remaining,
+                expires_at: self.expires_at,
+                revoked: self.revoked,
+            },
+            verifier: Verifier::from_digest(self.digest),
+        })
+    }
+}
+
+fn project_scope(scope: &Scope) -> bool {
+    matches!(scope, Scope::TicketsRead | Scope::TicketsCreate)
 }
 
 /// One-time response. Never included in the list or audit trail.
@@ -138,6 +209,23 @@ impl Organization {
             return Err(Error::Unauthorized);
         }
         Ok(Admin(self))
+    }
+
+    /// Exchanges the initial trusted-host credential for a browser session once.
+    /// Keeps the original expiry and invalidates the initial credential and CSRF value.
+    ///
+    /// # Errors
+    /// Rejects an invalid, expired or already claimed credential or unavailable randomness.
+    pub fn claim_admin_handoff(&mut self, initial: &str) -> Result<Secret, Error> {
+        if self.handoff_claimed || !self.is_admin(initial) {
+            return Err(Error::Unauthorized);
+        }
+        let (session, cookie) = Verifier::issue().map_err(|_| Error::Unavailable)?;
+        let (_, csrf) = Verifier::issue().map_err(|_| Error::Unavailable)?;
+        self.session = session;
+        self.csrf = csrf;
+        self.handoff_claimed = true;
+        Ok(cookie)
     }
 
     /// Resolves a management credential inside this organization only.
@@ -224,10 +312,7 @@ impl Admin<'_> {
         scopes: &[Scope],
     ) -> Result<IssuedToken, Error> {
         let queue = self.0.projects.get(&project).ok_or(Error::NotFound)?.queue;
-        if scopes
-            .iter()
-            .any(|s| !matches!(s, Scope::TicketsRead | Scope::TicketsCreate))
-        {
+        if !scopes.iter().all(project_scope) {
             return Err(Error::Forbidden);
         }
         self.issue_scoped(queue, Some(project), scopes)
@@ -249,7 +334,8 @@ impl Admin<'_> {
             queue,
             project,
             scopes: scopes.iter().copied().collect(),
-            expires: Instant::now() + Duration::from_secs(30 * 86400),
+            expires: Instant::now() + TOKEN_LIFETIME,
+            expires_at: SystemTime::now() + TOKEN_LIFETIME,
             revoked: false,
         };
         self.0.tokens.insert(id, Token { info, verifier });
@@ -275,7 +361,7 @@ impl Access<'_> {
     pub(super) fn project(&self) -> Option<ProjectId> {
         match self.actor {
             Actor::Token(id) => self.org.tokens.get(&id).and_then(|t| t.info.project),
-            Actor::Admin | Actor::Member(_) | Actor::IssueWorker => None,
+            Actor::Admin | Actor::Member(_) | Actor::IssueWorker | Actor::BotWorker => None,
         }
     }
 
@@ -292,7 +378,7 @@ impl Access<'_> {
                 }
                 Ok(())
             }
-            Actor::Member(_) | Actor::IssueWorker => Err(Error::Forbidden),
+            Actor::Member(_) | Actor::IssueWorker | Actor::BotWorker => Err(Error::Forbidden),
         }
     }
 }

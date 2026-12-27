@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Actor, Admin, Error, MemberId, NoticeKind, Organization, QueueId, TicketId, next_id};
 use ticket_domain::{ProjectAction, Status};
 
 /// Stable identifier local to an organization. Names can change.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ProjectId(pub u64);
 
 /// A human decision. Repository routing is exclusively server-controlled.
@@ -19,7 +21,8 @@ pub enum MemberAction {
 }
 
 /// An explicit grant for one member in one project. Never grants organization administration.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProjectRole {
     /// Open tickets and follow one's own requests.
     Requester,
@@ -81,7 +84,7 @@ pub struct Project {
     pub repository: Option<String>,
     pub(super) github_repo: Option<u64>,
     pub(super) routing_revision: usize,
-    roles: BTreeMap<MemberId, BTreeSet<ProjectRole>>,
+    pub(super) roles: BTreeMap<MemberId, BTreeSet<ProjectRole>>,
 }
 
 impl Project {
@@ -259,7 +262,7 @@ impl Organization {
 
     // Sender IDs are comparable only within an authenticated installation.
     // Cross-platform review requires a verified organization identity link.
-    fn distinct_accounts(&self, a: MemberId, b: MemberId) -> bool {
+    pub(super) fn distinct_accounts(&self, a: MemberId, b: MemberId) -> bool {
         let Some((a, b)) = self.members.get(&a).zip(self.members.get(&b)) else {
             return false;
         };
@@ -274,7 +277,7 @@ impl Organization {
             && match requester {
                 Actor::Member(author) => self.distinct_accounts(author, member),
                 Actor::Token(_) => true,
-                Actor::Admin | Actor::IssueWorker => false,
+                Actor::Admin | Actor::IssueWorker | Actor::BotWorker => false,
             }
     }
 
@@ -384,7 +387,11 @@ impl Organization {
         self.record_in(Actor::Member(member), operation, id.0, Some(project_id));
         Ok(())
     }
-    fn project_name(&self, name: &str, except: Option<ProjectId>) -> Result<String, Error> {
+    pub(super) fn project_name(
+        &self,
+        name: &str,
+        except: Option<ProjectId>,
+    ) -> Result<String, Error> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
             return Err(Error::Invalid);

@@ -14,15 +14,18 @@ base64 = "0.22"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+subtle = { version = "2.6", default-features = false }
 ticket-application = { path = "../../crates/application" }
 ticket-auth = { path = "../../crates/auth" }
 ticket-connectors = { path = "../../crates/connectors" }
+ticket-postgres = { path = "../../crates/postgres" }
 ticket-web = { path = "../../crates/web" }
-tokio = { version = "1", features = ["rt", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
 trillium.workspace = true
 trillium-router.workspace = true
 trillium-tokio = { version = "0.6.4", default-features = false }
 
 [dev-dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }
 tempfile = "3.25"
 trillium-testing.workspace = true

@@ -231,13 +231,17 @@ impl Live<'_> {
         &self,
         action: impl FnOnce(&mut Organization) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut org = self.tenant.lock().map_err(|_| Error::Unavailable)?;
-        self.run.check(&org)?;
-        action(&mut org)
+        Organization::transact(self.tenant, |org| {
+            self.run.check(org)?;
+            action(org)
+        })
     }
 
     fn check(&self) -> Result<(), Error> {
-        self.with_org(|_| Ok(()))
+        // Local connection liveness is polled every 250 ms. Authorization
+        // for messages and deliveries is checked separately in with_org.
+        let org = self.tenant.lock().map_err(|_| Error::Unavailable)?;
+        self.run.check(&org)
     }
     fn report(&self, state: LinkState) -> Result<(), Error> {
         self.with_org(|org| self.run.report(org, state))

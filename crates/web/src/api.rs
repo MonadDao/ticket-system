@@ -1,12 +1,203 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ticket_application::{Access, BotId, Error, MemberId, OrgId, Platform, TicketId};
-use trillium::{Conn, Status};
+use ticket_application::{Access, BotId, Error, MemberId, OrgId, Platform, Scope, TicketId};
+use trillium::{Conn, Handler, Method, Status};
+use trillium_router::Router;
 
 use crate::{
     Organizations,
     http::{Failure, Response, json_body, number, single, state},
 };
+
+const PREFIX: &str = "/api/v1/orgs/{org}";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    ListBots,
+    AddBot,
+    SetBot,
+    ListMembers,
+    AddMember,
+    SetMember,
+    CreateTicket,
+    GetTicket,
+    CloseTicket,
+}
+
+pub(crate) struct Contract {
+    pub method: Method,
+    pub path: &'static str,
+    pub id: &'static str,
+    pub summary: &'static str,
+    pub scope: Scope,
+    pub input: Option<&'static str>,
+    pub success: Status,
+    pub output: Option<&'static str>,
+}
+
+impl Operation {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::ListBots,
+        Self::AddBot,
+        Self::SetBot,
+        Self::ListMembers,
+        Self::AddMember,
+        Self::SetMember,
+        Self::CreateTicket,
+        Self::GetTicket,
+        Self::CloseTicket,
+    ];
+
+    pub(crate) fn contract(self) -> Contract {
+        use Method::{Get, Patch, Post};
+        use Scope::{
+            BotsRead, BotsWrite, MembersRead, MembersWrite, TicketsClose, TicketsCreate,
+            TicketsRead,
+        };
+        use Status::{Created, NoContent, Ok};
+
+        let (method, path, id, summary, scope, input, success, output) = match self {
+            Self::ListBots => (
+                Get,
+                "/bots",
+                "listBots",
+                "列出队列群绑定",
+                BotsRead,
+                None,
+                Ok,
+                Some("Bots"),
+            ),
+            Self::AddBot => (
+                Post,
+                "/bots",
+                "addBot",
+                "添加群绑定",
+                BotsWrite,
+                Some("NewBot"),
+                Created,
+                Some("CreatedResource"),
+            ),
+            Self::SetBot => (
+                Patch,
+                "/bots/{id}",
+                "setBot",
+                "启用或停用群绑定",
+                BotsWrite,
+                Some("Enabled"),
+                NoContent,
+                None,
+            ),
+            Self::ListMembers => (
+                Get,
+                "/members",
+                "listMembers",
+                "列出队列聊天成员",
+                MembersRead,
+                None,
+                Ok,
+                Some("Members"),
+            ),
+            Self::AddMember => (
+                Post,
+                "/members",
+                "addMember",
+                "添加普通聊天成员",
+                MembersWrite,
+                Some("NewMember"),
+                Created,
+                Some("CreatedResource"),
+            ),
+            Self::SetMember => (
+                Patch,
+                "/members/{id}",
+                "setMember",
+                "启用或停用聊天成员",
+                MembersWrite,
+                Some("Enabled"),
+                NoContent,
+                None,
+            ),
+            Self::CreateTicket => (
+                Post,
+                "/tickets",
+                "createTicket",
+                "创建工单",
+                TicketsCreate,
+                Some("NewTicket"),
+                Created,
+                Some("CreatedTicket"),
+            ),
+            Self::GetTicket => (
+                Get,
+                "/tickets/{id}",
+                "getTicket",
+                "查询工单",
+                TicketsRead,
+                None,
+                Ok,
+                Some("Ticket"),
+            ),
+            Self::CloseTicket => (
+                Post,
+                "/tickets/{id}/close",
+                "closeTicket",
+                "关闭非项目工单",
+                TicketsClose,
+                Some("CloseTicket"),
+                NoContent,
+                None,
+            ),
+        };
+        Contract {
+            method,
+            path,
+            id,
+            summary,
+            scope,
+            input,
+            success,
+            output,
+        }
+    }
+}
+
+impl Contract {
+    pub(crate) fn path(&self) -> String {
+        format!("{PREFIX}{}", self.path)
+    }
+}
+
+impl Handler for Operation {
+    async fn run(&self, conn: Conn) -> Conn {
+        match self {
+            Self::ListBots => bots(conn).await,
+            Self::AddBot => add_bot(conn).await,
+            Self::SetBot => set_bot(conn).await,
+            Self::ListMembers => members(conn).await,
+            Self::AddMember => add_member(conn).await,
+            Self::SetMember => set_member(conn).await,
+            Self::CreateTicket => create_ticket(conn).await,
+            Self::GetTicket => ticket(conn).await,
+            Self::CloseTicket => close_ticket(conn).await,
+        }
+    }
+}
+
+pub(crate) fn routes(mut router: Router) -> Router {
+    for operation in Operation::ALL {
+        let contract = operation.contract();
+        let path = contract
+            .path()
+            .replace("{org}", ":org")
+            .replace("{id}", ":id");
+        let methods: &[_] = match contract.method {
+            Method::Get => &[Method::Get, Method::Head],
+            ref method => std::slice::from_ref(method),
+        };
+        router = router.any(methods, path, operation);
+    }
+    router
+}
 
 fn authorized<T>(
     conn: &Conn,
@@ -20,7 +211,7 @@ fn authorized<T>(
     Ok(state.with_org(OrgId(org), |tenant| action(&mut tenant.bearer(token)?))?)
 }
 
-pub(crate) async fn bots(conn: Conn) -> Conn {
+async fn bots(conn: Conn) -> Conn {
     let result = number(&conn, "org").and_then(|org| {
         authorized(&conn, org, |access| {
             let bots = access.bots()?.into_iter().map(|b| json!({
@@ -40,7 +231,7 @@ struct NewBot {
     chat: String,
 }
 
-pub(crate) async fn add_bot(mut conn: Conn) -> Conn {
+async fn add_bot(mut conn: Conn) -> Conn {
     let result = async {
         let org = number(&conn, "org")?;
         let input = json_body::<NewBot>(&mut conn).await;
@@ -64,7 +255,7 @@ struct Enabled {
     enabled: bool,
 }
 
-pub(crate) async fn set_bot(mut conn: Conn) -> Conn {
+async fn set_bot(mut conn: Conn) -> Conn {
     let result = async {
         let org = number(&conn, "org")?;
         let id = BotId(number(&conn, "id")?);
@@ -78,7 +269,7 @@ pub(crate) async fn set_bot(mut conn: Conn) -> Conn {
     Response::send(conn, result)
 }
 
-pub(crate) async fn members(conn: Conn) -> Conn {
+async fn members(conn: Conn) -> Conn {
     let result = number(&conn, "org").and_then(|org| {
         authorized(&conn, org, |access| {
             let members = access.members()?.into_iter().map(|m| {
@@ -97,7 +288,7 @@ struct NewMember {
     sender: String,
 }
 
-pub(crate) async fn add_member(mut conn: Conn) -> Conn {
+async fn add_member(mut conn: Conn) -> Conn {
     let result = async {
         let org = number(&conn, "org")?;
         let input = json_body::<NewMember>(&mut conn).await;
@@ -111,7 +302,7 @@ pub(crate) async fn add_member(mut conn: Conn) -> Conn {
     Response::send(conn, result)
 }
 
-pub(crate) async fn set_member(mut conn: Conn) -> Conn {
+async fn set_member(mut conn: Conn) -> Conn {
     let result = async {
         let org = number(&conn, "org")?;
         let id = MemberId(number(&conn, "id")?);
@@ -131,7 +322,7 @@ struct NewTicket {
     title: String,
 }
 
-pub(crate) async fn create_ticket(mut conn: Conn) -> Conn {
+async fn create_ticket(mut conn: Conn) -> Conn {
     let result = async {
         let org = number(&conn, "org")?;
         let input = json_body::<NewTicket>(&mut conn).await;
@@ -154,7 +345,7 @@ pub(crate) async fn create_ticket(mut conn: Conn) -> Conn {
     Response::send(conn, result)
 }
 
-pub(crate) async fn ticket(conn: Conn) -> Conn {
+async fn ticket(conn: Conn) -> Conn {
     let result = (|| {
         let org = number(&conn, "org")?;
         let id = number(&conn, "id")?;
@@ -176,7 +367,7 @@ struct Close {
     version: i64,
 }
 
-pub(crate) async fn close_ticket(mut conn: Conn) -> Conn {
+async fn close_ticket(mut conn: Conn) -> Conn {
     let result = async {
         let org = number(&conn, "org")?;
         let id = TicketId(number(&conn, "id")?);

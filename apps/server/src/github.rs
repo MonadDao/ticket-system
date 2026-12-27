@@ -91,7 +91,7 @@ impl Github {
         router
             .any(&read, "/o/:org/settings/github/install", Self::install)
             .post("/o/:org/settings/github/connect", Self::connect)
-            .any(&read, CALLBACK, Self::callback)
+            .get(CALLBACK, Self::callback)
             .post("/o/:org/settings/github/confirm", Self::confirm)
             .post("/o/:org/settings/github/disconnect", Self::disconnect)
             .post("/integrations/github/webhook", Self::webhook)
@@ -417,6 +417,19 @@ mod tests {
     use super::*;
     use ticket_application::{Organization, QueueId};
     use ticket_connectors::github::Revocation;
+    use trillium_testing::TestServer;
+
+    #[tokio::test]
+    async fn head_cannot_enter_the_oauth_callback() -> Result<(), Error> {
+        let (org, _) = Organization::provision(OrgId(1), &[QueueId(1)])?;
+        let orgs = Organizations::new("https://tickets.example", vec![org])?;
+        let http =
+            TestServer::new(ticket_web::workspace(orgs, Github::routes(Router::new()))).await;
+        http.build(Method::Head, CALLBACK)
+            .await
+            .assert_status(Status::MethodNotAllowed);
+        Ok(())
+    }
 
     fn begin(control: &mut Control, org: OrgId) -> Result<Secret, Error> {
         let (state, proof) = Verifier::issue().map_err(|_| Error::Unavailable)?;

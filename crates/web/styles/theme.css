@@ -1,0 +1,88 @@
+/* Match the OS without a theme script or inline styles. */
+:root {
+  color-scheme: light dark;
+  --background: #f6f8fa;
+  --foreground: #192932;
+  --card: #ffffff;
+  --primary: #056957;
+  --primary-foreground: #ffffff;
+  --secondary: var(--muted);
+  --accent: #daf3eb;
+  --accent-foreground: #075646;
+  --muted: #edf1f4;
+  --muted-foreground: #50616d;
+  --destructive: #ac2438;
+  --border: #dae2e6;
+  --input: #99a8b2;
+  --ring: #007361;
+  --status-open: #e0f2fe;
+  --status-open-fg: #075985;
+  --status-review: #fff1cd;
+  --status-review-fg: #804400;
+  --status-issue: #eee9ff;
+  --status-issue-fg: #53359e;
+  --status-rejected: #ffe7e9;
+  --status-rejected-fg: #982336;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #10191e;
+    --foreground: #e8f0f3;
+    --card: #182429;
+    --primary: #69dfbe;
+    --primary-foreground: #092f28;
+    --secondary: var(--muted);
+    --accent: #163f37;
+    --accent-foreground: #93f0cf;
+    --muted: #24343c;
+    --muted-foreground: #b0c2cc;
+    --destructive: #ff9eab;
+    --border: #35474f;
+    --input: #728792;
+    --ring: #75ebc9;
+    --status-open: #113957;
+    --status-open-fg: #bae6fd;
+    --status-review: #493418;
+    --status-review-fg: #ffda91;
+    --status-issue: #362e54;
+    --status-issue-fg: #ded2ff;
+    --status-rejected: #502332;
+    --status-rejected-fg: #ffc4ce;
+  }
+}
+
+@theme inline {
+  --font-sans: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --radius-md: 0.45rem;
+  --radius-lg: 0.6rem;
+  --radius-xl: 0.8rem;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--muted);
+  --color-secondary-foreground: var(--foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-status-open: var(--status-open);
+  --color-status-open-fg: var(--status-open-fg);
+  --color-status-review: var(--status-review);
+  --color-status-review-fg: var(--status-review-fg);
+  --color-status-issue: var(--status-issue);
+  --color-status-issue-fg: var(--status-issue-fg);
+  --color-status-active: var(--accent);
+  --color-status-active-fg: var(--accent-foreground);
+  --color-status-rejected: var(--status-rejected);
+  --color-status-rejected-fg: var(--status-rejected-fg);
+  --color-status-closed: var(--muted);
+  --color-status-closed-fg: var(--muted-foreground);
+}

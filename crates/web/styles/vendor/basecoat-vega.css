@@ -1,0 +1,350 @@
+/* Basecoat 1.4.6 (MIT). See LICENSE.basecoat and README.md for the selection. */
+/* Button */
+@layer components {
+  .btn {
+    @apply inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-all outline-none select-none disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0;
+  }
+  .btn:has(> input:is([type='checkbox'], [type='radio'])) {
+    @apply relative;
+  }
+  .btn > input:is([type='checkbox'], [type='radio']) {
+    @apply sr-only;
+  }
+  @media (forced-colors: active) {
+    .btn:has(> input:checked)::after {
+      content: '';
+      position: absolute;
+      inset: 4px;
+      border: 2px solid Highlight;
+      pointer-events: none;
+    }
+    .btn:focus-visible,
+    .btn:has(> input:focus-visible) {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
+  .btn:has(> input:disabled) {
+    @apply pointer-events-none opacity-50;
+  }
+}
+
+/* Input */
+@layer components {
+  .field > input:is([type='text'], [type='search']):not(:is(.command > header input, .dialog > * > header input)),
+  .field > input:is([type='email'], [type='password'], [type='number'], [type='file'], [type='tel'], [type='url'], [type='date'], [type='datetime-local'], [type='month'], [type='week'], [type='time']),
+  .input:is([type='text'], [type='email'], [type='password'], [type='number'], [type='file'], [type='tel'], [type='url'], [type='search'], [type='date'], [type='datetime-local'], [type='month'], [type='week'], [type='time'], :not([type])) {
+    @apply w-full min-w-0 outline-none file:inline-flex file:border-0 file:bg-transparent file:text-foreground placeholder:text-muted-foreground disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50;
+  }
+}
+
+/* Native Select */
+@layer components {
+  .field > select,
+  select.select {
+    @apply min-w-0 appearance-auto outline-none select-none disabled:cursor-not-allowed disabled:opacity-50;
+
+    option,
+    optgroup {
+      @apply bg-[Canvas] text-[CanvasText];
+    }
+  }
+}
+
+/* Label */
+@layer components {
+  .field > label,
+  .field > section > label,
+  .label {
+    @apply flex items-center select-none peer-disabled:pointer-events-none;
+
+    &:has(>*:disabled),
+    &:has(+*:disabled) {
+      @apply pointer-events-none;
+    }
+  }
+}
+
+/* Tables */
+@layer components {
+  .table-container {
+    @apply relative w-full overflow-x-auto;
+  }
+
+  .table {
+    @apply w-full caption-bottom;
+
+    thead {
+      @apply [&_tr]:border-b;
+    }
+
+    tbody {
+      @apply [&_tr:last-child]:border-0;
+    }
+
+    tfoot {
+      @apply border-t font-medium [&>tr]:last:border-b-0;
+    }
+
+    tr {
+      @apply border-b transition-colors data-[state=selected]:bg-muted;
+    }
+
+    th {
+      @apply align-middle font-medium whitespace-nowrap;
+    }
+
+    td {
+      @apply align-middle whitespace-nowrap;
+    }
+  }
+}
+
+/* Badge */
+@layer components {
+  .badge {
+    @apply inline-flex w-fit shrink-0 items-center justify-center overflow-hidden whitespace-nowrap focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>svg]:pointer-events-none;
+  }
+}
+
+/* Alert */
+@layer components {
+  .alert {
+    @apply relative w-full;
+  }
+
+  .alert:has(> footer) {
+    @apply pe-[4.5rem];
+  }
+
+  .alert > :is(h2, h3, h4, h5, h6, strong, [data-title]) {
+    @apply min-h-4;
+  }
+
+  .alert > :is(h2, h3, h4, h5, h6, strong, [data-title], section, div, p) :where(a[href]:not(.btn)) {
+    @apply underline underline-offset-3 hover:text-foreground;
+  }
+
+  .alert > :is(section, div):not([data-title]) {
+    @apply grid justify-items-start gap-1;
+
+    :where(p, ul, ol) {
+      @apply m-0;
+    }
+
+    :where(p, ul, ol):not(:last-child) {
+      @apply mb-4;
+    }
+
+    ul {
+      @apply list-inside list-disc;
+    }
+
+    ol {
+      @apply list-inside list-decimal;
+    }
+  }
+
+  .alert > footer {
+    @apply absolute;
+  }
+}
+
+/* Vega */
+@layer components {
+  /* Button */
+  .btn {
+    @apply rounded-md border border-transparent bg-clip-padding text-sm font-medium focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px] aria-invalid:border-destructive aria-invalid:ring-[3px] aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 active:not-aria-[haspopup]:translate-y-px [&_svg:not([class*='size-'])]:size-4;
+  }
+
+  .btn:not([data-size]),
+  .btn[data-size='default'] {
+    @apply h-9 gap-1.5 px-2.5 has-[[data-icon='inline-end']]:pe-2 has-[[data-icon='inline-start']]:ps-2;
+  }
+
+  .btn[data-size='xs'] {
+    @apply h-6 gap-1 px-2 text-xs rounded-[min(var(--radius-md),8px)] [&_svg:not([class*='size-'])]:size-3 has-[[data-icon='inline-end']]:pe-1.5 has-[[data-icon='inline-start']]:ps-1.5;
+  }
+
+  .btn[data-size='sm'] {
+    @apply h-8 gap-1 px-2.5 rounded-[min(var(--radius-md),10px)] has-[[data-icon='inline-end']]:pe-1.5 has-[[data-icon='inline-start']]:ps-1.5;
+  }
+
+  .btn[data-size='lg'] {
+    @apply h-10 gap-1.5 px-2.5 has-[[data-icon='inline-end']]:pe-2 has-[[data-icon='inline-start']]:ps-2;
+  }
+
+  .btn[data-size='icon'] {
+    @apply size-9;
+  }
+
+  .btn[data-size='icon-xs'] {
+    @apply size-6 rounded-[min(var(--radius-md),8px)] [&_svg:not([class*='size-'])]:size-3;
+  }
+
+  .btn[data-size='icon-sm'] {
+    @apply size-8 rounded-[min(var(--radius-md),10px)];
+  }
+
+  .btn[data-size='icon-lg'] {
+    @apply size-10;
+  }
+
+  .btn:not([data-variant]),
+  .btn[data-variant='primary'] {
+    @apply bg-primary text-primary-foreground hover:bg-primary/90;
+  }
+
+  .btn[data-variant='secondary'] {
+    @apply bg-secondary text-secondary-foreground hover:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_5%)] aria-expanded:bg-secondary aria-expanded:text-secondary-foreground;
+  }
+
+  .btn[data-variant='outline'] {
+    @apply border-border bg-background shadow-xs hover:bg-muted hover:text-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50 aria-expanded:bg-muted aria-expanded:text-foreground;
+  }
+
+  .btn[data-variant='ghost'] {
+    @apply hover:bg-muted hover:text-foreground dark:hover:bg-muted/50 aria-expanded:bg-muted aria-expanded:text-foreground;
+  }
+
+  .btn[data-variant='link'] {
+    @apply text-primary underline-offset-4 hover:underline;
+  }
+
+  .btn[data-variant='destructive'] {
+    @apply bg-destructive/10 text-destructive hover:bg-destructive/20 dark:bg-destructive/20 dark:hover:bg-destructive/30 focus-visible:border-destructive/40 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40;
+  }
+
+  .btn:has(> input:checked) {
+    @apply bg-muted text-foreground hover:bg-muted dark:bg-muted dark:hover:bg-muted;
+  }
+  .btn:has(> input:focus-visible) {
+    @apply border-ring ring-ring/50 ring-[3px] dark:border-ring;
+  }
+
+  /* Input */
+  .field > input:is([type='text'], [type='search']):not(:is(.command > header input, .dialog > * > header input)),
+  .field > input:is([type='email'], [type='password'], [type='number'], [type='file'], [type='tel'], [type='url'], [type='date'], [type='datetime-local'], [type='month'], [type='week'], [type='time'], :not([type])),
+  .input:is([type='text'], [type='email'], [type='password'], [type='number'], [type='file'], [type='tel'], [type='url'], [type='search'], [type='date'], [type='datetime-local'], [type='month'], [type='week'], [type='time'], :not([type])) {
+    @apply dark:bg-input/30 border-input focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive dark:aria-invalid:border-destructive/50 h-9 rounded-md border bg-transparent px-2.5 py-1 text-base shadow-xs transition-[color,box-shadow] file:h-7 file:text-sm file:font-medium focus-visible:ring-3 aria-invalid:ring-3 md:text-sm;
+  }
+
+  /* Native Select */
+  .field > select,
+  select.select {
+    @apply border-input placeholder:text-muted-foreground selection:bg-primary selection:text-primary-foreground dark:bg-input/30 dark:hover:bg-input/50 focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive dark:aria-invalid:border-destructive/50 h-9 w-fit rounded-md border bg-transparent py-1 px-2.5 text-base md:text-sm shadow-xs transition-[color,box-shadow] focus-visible:ring-3 aria-invalid:ring-3 data-[size=sm]:h-8;
+  }
+
+
+  /* Alert */
+  .alert {
+    @apply grid gap-0.5 rounded-lg border px-4 py-3 text-start text-sm has-[>svg]:grid-cols-[auto_1fr] has-[>svg]:gap-x-2.5 [&>svg]:row-span-2 [&>svg]:translate-y-0.5 [&>svg]:text-current [&>svg:not([class*='size-'])]:size-4;
+  }
+
+  .alert {
+    @apply bg-card text-card-foreground;
+  }
+
+  .alert[data-variant='destructive'] {
+    @apply text-destructive bg-card [&>svg]:text-current;
+  }
+
+  .alert > :is(h2, h3, h4, h5, h6, strong, [data-title]),
+  .alert[data-variant='destructive'] > :is(h2, h3, h4, h5, h6, strong, [data-title]) {
+    @apply font-medium;
+  }
+
+
+  .alert > svg ~ :is(h2, h3, h4, h5, h6, strong, [data-title]) {
+    @apply col-start-2;
+  }
+  .alert > :is(section, div, p):not([data-title]) {
+    @apply text-muted-foreground text-sm text-balance md:text-pretty [&_p:not(:last-child)]:mb-4;
+  }
+
+  .alert[data-variant='destructive'] > :is(section, div, p):not([data-title]) {
+    @apply text-destructive/90 text-sm text-balance md:text-pretty [&_p:not(:last-child)]:mb-4;
+  }
+
+  .alert > footer,
+  .alert[data-variant='destructive'] > footer {
+    @apply top-2.5 end-3;
+  }
+
+  /* Badge */
+  .badge {
+    @apply h-5 gap-1 rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium transition-all has-[[data-icon='inline-start']]:ps-1.5 has-[[data-icon='inline-end']]:pe-1.5 [&>svg]:size-3!;
+  }
+
+  .badge:not([data-variant]),
+  .badge[data-variant='primary'] {
+    @apply bg-primary text-primary-foreground [a]:hover:bg-primary/80;
+  }
+
+  .badge[data-variant='secondary'] {
+    @apply bg-secondary text-secondary-foreground [a]:hover:bg-secondary/80;
+  }
+
+  .badge[data-variant='outline'] {
+    @apply border-border text-foreground [a]:hover:bg-muted [a]:hover:text-muted-foreground;
+  }
+
+  .badge[data-variant='destructive'] {
+    @apply bg-destructive/10 [a]:hover:bg-destructive/20 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 text-destructive dark:bg-destructive/20;
+  }
+
+  .badge[data-variant='ghost'] {
+    @apply hover:bg-muted hover:text-muted-foreground dark:hover:bg-muted/50;
+  }
+
+  .badge[data-variant='link'] {
+    @apply text-primary underline-offset-4 hover:underline;
+  }
+
+  /* Label */
+  .field > label,
+  .label {
+    @apply gap-2 text-sm leading-none font-medium in-data-[disabled=true]:opacity-50 peer-disabled:opacity-50;
+  }
+
+  .field > section > label {
+    @apply gap-2 text-sm leading-snug font-medium in-data-[disabled=true]:opacity-50 peer-disabled:opacity-50;
+  }
+
+  /* Table */
+  .table-container {
+    @apply relative w-full overflow-x-auto;
+  }
+
+  .table {
+    @apply w-full caption-bottom text-sm;
+  }
+
+  .table thead {
+    @apply [&_tr]:border-b;
+  }
+
+  .table tbody {
+    @apply [&_tr:last-child]:border-0;
+  }
+
+  .table tfoot {
+    @apply bg-muted/50 border-t font-medium [&>tr]:last:border-b-0;
+  }
+
+  .table tr {
+    @apply hover:bg-muted/50 data-[state=selected]:bg-muted border-b transition-colors;
+  }
+
+  .table th {
+    @apply text-foreground h-10 px-2 text-start align-middle font-medium whitespace-nowrap;
+  }
+
+  .table td {
+    @apply p-2 align-middle whitespace-nowrap;
+  }
+
+  .table caption {
+    @apply text-muted-foreground mt-4 text-sm;
+  }
+}

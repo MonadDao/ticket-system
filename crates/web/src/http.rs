@@ -57,7 +57,12 @@ impl Response {
 
     /// An HTML document rendered by Leptos.
     pub fn html(html: String) -> Self {
-        Self::body(Status::Ok, "text/html; charset=utf-8", html)
+        Self::html_with_status(Status::Ok, html)
+    }
+
+    /// An HTML document rendered with an explicit HTTP status.
+    pub fn html_with_status(status: Status, html: String) -> Self {
+        Self::body(status, "text/html; charset=utf-8", html)
     }
 
     pub(crate) fn json(status: Status, json: Value) -> Self {
@@ -209,7 +214,17 @@ impl Handler for Protect {
     }
 
     async fn before_send(&self, conn: Conn) -> Conn {
-        conn.with_response_header("cache-control", "private, no-store")
+        let cache = if conn.path() == crate::page::CSS_PATH.as_str()
+            && conn.status() == Some(Status::Ok)
+            && matches!(
+                conn.method(),
+                trillium::Method::Get | trillium::Method::Head
+            ) {
+            "public, max-age=31536000, immutable"
+        } else {
+            "private, no-store"
+        };
+        conn.with_response_header("cache-control", cache)
             .with_response_header("referrer-policy", "no-referrer")
             .with_response_header("x-content-type-options", "nosniff")
             .with_response_header(

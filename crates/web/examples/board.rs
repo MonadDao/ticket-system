@@ -1,8 +1,8 @@
-//! Render the real organization home with synthetic data, without a server or network.
+//! Render a real workspace page with synthetic data, without a server or network.
 use ticket_application::{
     Error, Incoming, OrgId, Organization, Platform,
     ProjectRole::{Executor, Requester, Reviewer},
-    QueueId,
+    QueueId, RelationAction, TicketId,
 };
 use ticket_web::{Organizations, workspace};
 use trillium_router::Router;
@@ -10,6 +10,38 @@ use trillium_testing::TestServer;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let page = std::env::args().nth(1);
+    let path = match page.as_deref() {
+        Some("login") => {
+            println!("{}", ticket_web::platform_login(None));
+            return Ok(());
+        }
+        Some("directory") => {
+            let directory = ticket_web::platform_directory(
+                "admin".into(),
+                "demo-only".into(),
+                vec![(OrgId(1), "演示组织".into())],
+            );
+            println!("{directory}");
+            return Ok(());
+        }
+        Some("github") => {
+            let selection = ticket_web::github_selection(
+                OrgId(1),
+                "demo-only".into(),
+                "demo-only".into(),
+                vec![(1, vec!["example/mobile".into()])],
+            );
+            println!("{selection}");
+            return Ok(());
+        }
+        Some("handoff") => "/o/1/sign-in",
+        Some("settings") => "/o/1/settings/integrations",
+        Some("api") => "/o/1/settings/integrations/api",
+        Some("relations") => "/o/1?ticket=1",
+        Some("board") | None => "/o/1",
+        _ => return Err(Error::Invalid.into()),
+    };
     let queue = QueueId(1);
     let (mut org, cookie) = Organization::provision(OrgId(1), &[queue])?;
     let mut admin = org.admin(cookie.expose())?;
@@ -59,17 +91,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or(Error::NotFound)?;
     org.resolve_issue(job, Some(12))?;
 
-    let orgs = Organizations::new("https://demo.example", vec![org])?;
+    org.register_deployment(Platform::WeCom, "demo")?;
+    let mut admin = org.admin(cookie.expose())?;
+    admin.change_relation(TicketId(1), TicketId(3), 0, RelationAction::Link)?;
+    let csrf = admin.csrf().to_owned();
+    let orgs = Organizations::new("https://localhost", vec![org])?.with_trial_handoff()?;
     let server = TestServer::new(workspace(orgs, Router::new())).await;
     let response = server
-        .get("/o/1")
+        .get(path)
         .with_request_header("cookie", format!("__Host-ticket={}", cookie.expose()))
         .await;
     if response.status() != trillium::Status::Ok {
         return Err(Error::Unavailable.into());
     }
-    let html = std::str::from_utf8(response.body_bytes())?;
-    if html.contains(cookie.expose()) || html.contains("name=\"csrf\"") {
+    let html = std::str::from_utf8(response.body_bytes())?.replace(&csrf, "demo-only");
+    if html.contains(cookie.expose()) || html.contains(&csrf) {
         return Err(Error::Forbidden.into());
     }
     println!("{html}");

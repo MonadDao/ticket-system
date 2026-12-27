@@ -16,9 +16,9 @@ use ring::{
 use rustls_pki_types::pem::{self, SectionKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ticket_application::{Error, GithubRepository, IssueJob, Organization};
+use ticket_application::{Error, GithubRepository, IssueJob, ModelName, Organization};
 
-use super::{Binding, Gateway, Http, Outcome, read};
+use super::{Binding, DeepSeek, Gateway, Http, Outcome, read};
 
 const API: &str = "https://api.github.com";
 const ACCEPT: &str = "application/vnd.github+json";
@@ -315,13 +315,12 @@ impl GithubApp {
     /// # Errors
     /// Fails if the local tenant lock or job state is unavailable.
     pub async fn run_once(&self, tenant: &Mutex<Organization>) -> Result<Outcome, Error> {
-        let (binding, grant, job) = {
-            let mut org = tenant.lock().map_err(|_| Error::Unavailable)?;
+        let work = Organization::transact(tenant, |org| {
             let Some((project, grant)) = org.github_ready() else {
-                return Ok(Outcome::Idle);
+                return Ok(None);
             };
             let Some(job) = org.claim_issue(project, grant.name())? else {
-                return Ok(Outcome::Idle);
+                return Ok(None);
             };
             let binding = Binding {
                 org: org.id(),
@@ -329,7 +328,10 @@ impl GithubApp {
                 repository: grant.name().to_owned(),
                 repository_id: grant.id(),
             };
-            (binding, grant, job)
+            Ok(Some((binding, grant, job)))
+        })?;
+        let Some((binding, grant, job)) = work else {
+            return Ok(Outcome::Idle);
         };
         let result = tokio::time::timeout(Duration::from_secs(240), async {
             check_grant(tenant, &job)?;
@@ -353,10 +355,7 @@ impl GithubApp {
         .ok()
         .and_then(Result::ok);
         let ticket = job.ticket();
-        let linked = tenant
-            .lock()
-            .map_err(|_| Error::Unavailable)?
-            .resolve_issue(job, result)?;
+        let linked = Organization::transact(tenant, |org| org.resolve_issue(job, result))?;
         Ok(linked.map_or(Outcome::NeedsReview(ticket), |number| {
             Outcome::Linked(ticket, number)
         }))
@@ -387,10 +386,7 @@ struct Scoped<'a> {
 }
 
 fn check_grant(tenant: &Mutex<Organization>, job: &IssueJob) -> Result<(), Error> {
-    tenant
-        .lock()
-        .map_err(|_| Error::Unavailable)?
-        .check_issue_grant(job)
+    Organization::transact(tenant, |org| org.check_issue_grant(job))
 }
 
 impl Gateway for Scoped<'_> {
@@ -408,9 +404,15 @@ impl Gateway for Scoped<'_> {
         check_grant(self.tenant, self.job)?;
         writer.create(path, body).await
     }
-    async fn infer(&self, data: Value) -> Result<Value, Error> {
+    async fn infer(&self, model: Option<&ModelName>, data: Value) -> Result<Value, Error> {
         check_grant(self.tenant, self.job)?;
-        self.http.infer(data).await
+        if let Some(model_id) = model.and_then(ModelName::deepseek_id) {
+            let client = Organization::transact(self.tenant, |org| {
+                DeepSeek::new(org.deepseek_key(self.job)?.expose())
+            })?;
+            return client.infer(&self.http.client, model_id, data).await;
+        }
+        self.http.infer(model, data).await
     }
 }
 

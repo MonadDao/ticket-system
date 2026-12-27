@@ -19,22 +19,22 @@ fn every_status_has_visible_text_and_matching_colors() {
         (
             Status::PendingReview,
             "待审查",
-            "bg-status-open text-status-open-fg",
+            "bg-status-review text-status-review-fg",
         ),
         (
             Status::Rejected,
             "已驳回",
-            "bg-status-closed text-status-closed-fg",
+            "bg-status-rejected text-status-rejected-fg",
         ),
         (
             Status::AwaitingIssue,
             "待关联 GitHub Issue",
-            "bg-status-open text-status-open-fg",
+            "bg-status-issue text-status-issue-fg",
         ),
         (
             Status::InProgress,
             "执行中",
-            "bg-status-open text-status-open-fg",
+            "bg-status-active text-status-active-fg",
         ),
         (
             Status::Closed,
@@ -45,5 +45,7 @@ fn every_status_has_visible_text_and_matching_colors() {
         let html = view! { <TicketStatusBadge status=status/> }.to_html();
         assert!(html.contains(label), "{html}");
         assert!(html.contains(classes), "{html}");
+        assert!(html.contains("class=\"badge "), "{html}");
+        assert!(html.contains("data-status="), "{html}");
     }
 }

@@ -1,6 +1,8 @@
 //! Exercise the real HTTP router, including browser/API isolation and revocation.
 use http::{Method, Request, StatusCode};
-use ticket_application::{BotId, Incoming, OrgId, Organization, Platform, QueueId, Scope};
+use ticket_application::{
+    BotId, Incoming, ModelName, OrgId, Organization, OrganizationProfile, Platform, QueueId, Scope,
+};
 use ticket_web::{Organizations, workspace};
 use trillium::Handler;
 use trillium_router::Router;
@@ -10,6 +12,146 @@ type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 const PAGE: &str = "/o/1/settings/integrations";
 const ORIGIN: &str = "https://tickets.example";
+
+#[tokio::test]
+async fn model_settings_follow_organization_and_admin_scope() -> TestResult<()> {
+    let small = ModelName::try_from("pilot:small")?;
+    let large = ModelName::try_from("pilot:large")?;
+    let other = ModelName::try_from("another:model")?;
+    let profile = OrganizationProfile::new(
+        Some("<测试组织甲>"),
+        vec![small.clone(), large],
+        Some(small),
+    )?;
+    let (mut a, a_session) =
+        Organization::provision_with_profile(OrgId(1), &[QueueId(7)], profile)?;
+    let profile = OrganizationProfile::new(Some("测试组织乙"), vec![other.clone()], Some(other))?;
+    let (b, b_session) = Organization::provision_with_profile(OrgId(2), &[QueueId(7)], profile)?;
+    let cookie = a_session.expose();
+    let mut admin = a.admin(cookie)?;
+    let csrf = admin.csrf().to_owned();
+    let token = admin.issue(QueueId(7), &Scope::ALL)?.expose();
+    let mut access = admin.access(QueueId(7))?;
+    let bot = access.add_bot(Platform::WeCom, "test-bot", "test-group")?;
+    let member = access.add_member(bot, "test-user")?;
+    let member_cookie = a.start_member_session(member)?.expose();
+    let state = Organizations::new(ORIGIN, vec![a, b])?;
+    let router = test_server(state.clone()).await;
+
+    let settings = send(&router, home(cookie, PAGE)?, StatusCode::OK).await?;
+    assert!(settings.contains("&lt;测试组织甲&gt;"));
+    assert!(settings.contains("pilot:small") && settings.contains("pilot:large"));
+    assert!(!settings.contains("another:model"));
+    let b_settings = send(
+        &router,
+        home(b_session.expose(), "/o/2/settings/integrations")?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(b_settings.contains("another:model"));
+    assert!(!b_settings.contains("pilot:large"));
+    let board = send(&router, home(&member_cookie, "/o/1")?, StatusCode::OK).await?;
+    assert!(board.contains("&lt;测试组织甲&gt;"));
+    assert!(!board.contains("pilot:small"));
+
+    let change = "action=set_issue_model&model=pilot%3Alarge";
+    // Same-organization members and full-scope management tokens have no model authority.
+    for credential in [&token, &member_cookie] {
+        send(
+            &router,
+            form(credential, &csrf, change)?,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
+    }
+    let mut cross = form(cookie, &csrf, change)?;
+    *cross.uri_mut() = "/o/2/settings/integrations".parse()?;
+    send(&router, cross, StatusCode::UNAUTHORIZED).await?;
+    send(
+        &router,
+        form(cookie, "incorrect", change)?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    send(
+        &router,
+        form(
+            cookie,
+            &csrf,
+            "action=set_issue_model&model=another%3Amodel",
+        )?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    send(
+        &router,
+        form(
+            cookie,
+            &csrf,
+            "action=set_issue_model&model=pilot%3Alarge&base_url=https%3A%2F%2Fexample.org",
+        )?,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await?;
+    state.with_org(OrgId(1), |org| {
+        assert_eq!(
+            org.admin(cookie)?.issue_model().map(ModelName::as_str),
+            Some("pilot:small")
+        );
+        assert!(
+            org.audit()
+                .iter()
+                .all(|entry| entry.action != "organization.issue_model")
+        );
+        org.admin(cookie)?
+            .access(QueueId(7))?
+            .set_member(member, false)?;
+        Ok(())
+    })?;
+    send(
+        &router,
+        form(&member_cookie, &csrf, change)?,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await?;
+    for _ in 0..2 {
+        send(&router, form(cookie, &csrf, change)?, StatusCode::SEE_OTHER).await?;
+    }
+    state.with_org(OrgId(1), |org| {
+        assert_eq!(
+            org.admin(cookie)?.issue_model().map(ModelName::as_str),
+            Some("pilot:large")
+        );
+        assert_eq!(
+            org.audit()
+                .iter()
+                .filter(|entry| entry.action == "organization.issue_model")
+                .count(),
+            1
+        );
+        Ok(())
+    })?;
+    state.with_org(OrgId(2), |org| {
+        assert_eq!(
+            org.admin(b_session.expose())?
+                .issue_model()
+                .map(ModelName::as_str),
+            Some("another:model")
+        );
+        Ok(())
+    })?;
+    send(
+        &router,
+        form(cookie, &csrf, "action=set_issue_model&model=")?,
+        StatusCode::SEE_OTHER,
+    )
+    .await?;
+    state.with_org(OrgId(1), |org| {
+        assert!(org.admin(cookie)?.issue_model().is_none());
+        Ok(())
+    })?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn route_matching_preserves_methods_and_numeric_parameters() -> TestResult<()> {
@@ -185,6 +327,158 @@ fn api(method: &str, path: &str, token: &str, input: &'static str) -> TestResult
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(input.as_bytes().to_vec())?)
+}
+
+#[tokio::test]
+async fn local_handoff_rotates_organization_session_once() -> TestResult<()> {
+    let (a, handoff) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let (b, other) = Organization::provision(OrgId(2), &[QueueId(7)])?;
+    assert!(
+        Organizations::new(ORIGIN, Vec::new())?
+            .with_trial_handoff()
+            .is_err()
+    );
+    let origin = "https://localhost:3801";
+    let state = Organizations::new(origin, vec![a, b])?;
+    let disabled = test_server(state.clone()).await;
+    disabled.get("/o/1/sign-in").await.assert_status(404);
+    let router = test_server(state.with_trial_handoff()?).await;
+    router.get("/o/1/sign-in").await.assert_ok();
+    let claim = |path, from, initial| {
+        router
+            .post(path)
+            .with_request_header("origin", from)
+            .with_request_header("content-type", "application/x-www-form-urlencoded")
+            .with_body(format!("code={initial}"))
+    };
+    let path = "/o/1/sign-in";
+    claim(path, origin, other.expose()).await.assert_status(401);
+    claim(path, ORIGIN, handoff.expose())
+        .await
+        .assert_status(403);
+    claim("/o/2/sign-in", origin, handoff.expose())
+        .await
+        .assert_status(401);
+
+    let response = claim(path, origin, handoff.expose()).await;
+    response
+        .assert_status(303)
+        .assert_header("location", format!("{PAGE}#tokens").as_str());
+    let cookie = response
+        .response_headers()
+        .get_str("set-cookie")
+        .ok_or("missing cookie")?;
+    for attribute in [
+        "__Host-ticket=",
+        "Secure",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Path=/",
+    ] {
+        assert!(cookie.contains(attribute));
+    }
+    let session = cookie
+        .strip_prefix("__Host-ticket=")
+        .and_then(|s| s.split_once(';'))
+        .ok_or("invalid session")?
+        .0;
+    assert_ne!(session, handoff.expose());
+    send(&router, home(session, PAGE)?, StatusCode::OK).await?;
+    send(
+        &router,
+        home(handoff.expose(), PAGE)?,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await?;
+    claim(path, origin, handoff.expose())
+        .await
+        .assert_status(401);
+    claim(path, origin, session).await.assert_status(401);
+    send(&router, home(session, PAGE)?, StatusCode::OK).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn openapi_matches_management_routes_and_requires_an_org_admin() -> TestResult<()> {
+    let (mut org, admin) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let (other, other_admin) = Organization::provision(OrgId(2), &[QueueId(7)])?;
+    let mut operator = org.admin(admin.expose())?;
+    let mut access = operator.access(QueueId(7))?;
+    let bot = access.add_bot(Platform::WeCom, "test-bot", "test-group")?;
+    let member = access.add_member(bot, "test-user")?;
+    let member = org.start_member_session(member)?;
+    let token = org
+        .admin(admin.expose())?
+        .issue(QueueId(7), &[Scope::BotsRead])?
+        .expose();
+    let router = test_server(Organizations::new(ORIGIN, vec![org, other])?).await;
+    let docs = format!("{PAGE}/api");
+    let spec = format!("{docs}/openapi.json");
+
+    let settings = send(&router, home(admin.expose(), PAGE)?, StatusCode::OK).await?;
+    assert!(settings.contains(&docs));
+    let html = send(&router, home(admin.expose(), &docs)?, StatusCode::OK).await?;
+    assert!(html.contains(&spec));
+    let member_cookie = member.expose();
+    for path in [&docs, &spec] {
+        for denied in [member_cookie.as_str(), other_admin.expose()] {
+            send(&router, home(denied, path)?, StatusCode::UNAUTHORIZED).await?;
+        }
+        let bearer_only = Request::get(path.as_str())
+            .header("authorization", format!("Bearer {token}"))
+            .body(Vec::new())?;
+        send(&router, bearer_only, StatusCode::UNAUTHORIZED).await?;
+    }
+    let response = request(&router, home(admin.expose(), &spec)?).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", "application/json");
+    let schema: serde_json::Value = serde_json::from_slice(response.body_bytes())?;
+    assert_eq!(schema["openapi"], "3.1.1");
+    assert_eq!(schema["servers"][0]["url"], ORIGIN);
+    assert_eq!(
+        schema["components"]["securitySchemes"]["ManagementToken"]["scheme"],
+        "bearer"
+    );
+    assert_eq!(
+        schema["security"],
+        serde_json::json!([{"ManagementToken": []}])
+    );
+    assert!(!String::from_utf8_lossy(response.body_bytes()).contains(&token));
+    let paths = schema["paths"].as_object().ok_or("missing OpenAPI paths")?;
+    assert_eq!(
+        paths
+            .values()
+            .filter_map(serde_json::Value::as_object)
+            .map(serde_json::Map::len)
+            .sum::<usize>(),
+        9
+    );
+    for (method, suffix, scope) in [
+        ("get", "/bots", "bots:read"),
+        ("post", "/bots", "bots:write"),
+        ("patch", "/bots/{id}", "bots:write"),
+        ("get", "/members", "members:read"),
+        ("post", "/members", "members:write"),
+        ("patch", "/members/{id}", "members:write"),
+        ("post", "/tickets", "tickets:create"),
+        ("get", "/tickets/{id}", "tickets:read"),
+        ("post", "/tickets/{id}/close", "tickets:close"),
+    ] {
+        let endpoint = format!("/api/v1/orgs/{{org}}{suffix}");
+        let operation = &paths[&endpoint][method];
+        assert_eq!(operation["x-required-scope"], scope);
+        assert_eq!(operation["parameters"][0]["name"], "org");
+        assert_eq!(operation["parameters"][0]["example"], 1);
+        let uri = endpoint.replace("{org}", "1").replace("{id}", "1");
+        let req = Request::builder()
+            .method(method.to_ascii_uppercase().as_str())
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Vec::new())?;
+        send(&router, req, StatusCode::UNAUTHORIZED).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -738,20 +1032,180 @@ async fn repository_is_optional_and_only_admin_can_change_the_route() -> TestRes
     Ok(())
 }
 
-fn decision(cookie: &str, html: &str, action: &str) -> TestResult<Request<Vec<u8>>> {
-    let field = |name: &str| -> TestResult<&str> {
-        Ok(html
-            .split_once(&format!("name=\"{name}\" value=\""))
-            .and_then(|(_, tail)| tail.split_once('"'))
-            .ok_or("missing form field")?
-            .0)
+fn form_value<'a>(html: &'a str, name: &str) -> TestResult<&'a str> {
+    Ok(html
+        .split_once(&format!("name=\"{name}\" value=\""))
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .ok_or("missing form field")?
+        .0)
+}
+
+#[tokio::test]
+async fn ticket_relations_link_both_projects_and_follow_current_visibility() -> TestResult<()> {
+    use ticket_application::ProjectRole::Reviewer;
+    let (mut org, session) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let cookie = session.expose();
+    let mut admin = org.admin(cookie)?;
+    let mut queue = admin.access(QueueId(7))?;
+    let bot = queue.add_bot(Platform::WeCom, "bot", "room")?;
+    let member = queue.add_member(bot, "li")?;
+    let first = admin.create_project(QueueId(7), "前端", "")?;
+    let second = admin.create_project(QueueId(7), "后端", "example/private")?;
+    for (project, title) in [(first, "导出页面"), (second, "导出 <接口>")] {
+        let mut admin = org.admin(cookie)?;
+        admin.set_project_roles(project, member, &[Reviewer])?;
+        let token = admin.issue_project(project, &[Scope::TicketsCreate])?;
+        org.bearer(&token.expose())?.create_ticket(title)?;
+    }
+    let reader = org.start_member_session(member)?.expose();
+    let state = Organizations::new(ORIGIN, vec![org])?;
+    let router = test_server(state.clone()).await;
+    let change = |html: &str, id: u64, action: &str, related: u64| -> TestResult<_> {
+        let path = format!("/o/1/tickets/{id}/relations");
+        let target = format!("action=\"{path}\"");
+        let button = format!("name=\"action\" value=\"{action}\"");
+        let fields = html
+            .split("</form>")
+            .find(|form| form.contains(&target) && form.contains(&button))
+            .ok_or("missing relation form")?;
+        assert!(fields.contains("name=\"related\""));
+        let revision = form_value(fields, "revision")?;
+        let data = format!("action={action}&related={related}&revision={revision}");
+        let mut req = form(cookie, form_value(fields, "csrf")?, &data)?;
+        *req.uri_mut() = path.parse()?;
+        Ok(req)
     };
+    let home_page = send(&router, home(cookie, "/o/1")?, StatusCode::OK).await?;
+    assert!(home_page.contains("href=\"/o/1?ticket=1#ticket-1\""));
+    let editor = send(&router, home(cookie, "/o/1?ticket=1")?, StatusCode::OK).await?;
+    assert!(editor.contains("id=\"ticket-1\" open"));
+    assert!(editor.contains("<option value=\"2\">#2 · 导出 &lt;接口&gt;"));
+    assert!(!editor.contains("<option value=\"1\">"));
+    let stale = change(&editor, 1, "link", 2)?;
+    request(&router, change(&editor, 1, "link", 2)?)
+        .await
+        .assert_status(303)
+        .assert_header("location", "/o/1?ticket=1#ticket-1");
+    let forward = send(&router, home(&reader, "/o/1?project=1")?, StatusCode::OK).await?;
+    assert!(forward.contains("任务关联"));
+    assert!(forward.contains("关联 1"));
+    assert!(forward.contains("href=\"/o/1?ticket=2#ticket-2\""));
+    assert!(forward.contains("导出 &lt;接口&gt;"));
+    assert!(!forward.contains("example/private"));
+    assert!(!forward.contains("/relations\""));
+    let reverse = send(&router, home(&reader, "/o/1?project=2")?, StatusCode::OK).await?;
+    assert!(reverse.contains("href=\"/o/1?ticket=1#ticket-1\""));
+    assert!(reverse.contains("导出页面"));
+
+    state.with_org(OrgId(1), |org| {
+        org.admin(cookie)?.set_project_roles(second, member, &[])
+    })?;
+    let hidden = send(&router, home(&reader, "/o/1?ticket=1")?, StatusCode::OK).await?;
+    assert!(hidden.contains("导出页面"));
+    for absent in [
+        "接口",
+        "后端",
+        "ticket=2",
+        "/relations\"",
+        "link-count",
+        "任务关联",
+    ] {
+        assert!(!hidden.contains(absent), "{absent}");
+    }
+    send(
+        &router,
+        home(&reader, "/o/1?ticket=2")?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let editor = send(&router, home(cookie, "/o/1?ticket=2")?, StatusCode::OK).await?;
+    assert!(!editor.contains("name=\"action\" value=\"link\""));
+    request(&router, change(&editor, 2, "unlink", 1)?)
+        .await
+        .assert_status(303)
+        .assert_header("location", "/o/1?ticket=2#ticket-2");
+    send(&router, stale, StatusCode::CONFLICT).await?;
+    state.with_org(OrgId(1), |org| {
+        org.admin(cookie)?
+            .set_project_roles(second, member, &[Reviewer])
+    })?;
+    let cleared = send(&router, home(&reader, "/o/1?project=1")?, StatusCode::OK).await?;
+    assert!(!cleared.contains("接口"));
+    assert!(!cleared.contains("ticket=2"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ticket_relations_require_local_admin_origin_csrf_and_valid_endpoints() -> TestResult<()> {
+    let (mut org, session) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let (mut other, other_session) = Organization::provision(OrgId(2), &[QueueId(7)])?;
+    let cookie = session.expose();
+    for mut admin in [org.admin(cookie)?, other.admin(other_session.expose())?] {
+        let mut queue = admin.access(QueueId(7))?;
+        queue.create_ticket("一")?;
+        queue.create_ticket("二")?;
+    }
+    let mut admin = org.admin(cookie)?;
+    let csrf = admin.csrf().to_owned();
+    let token = admin.issue(QueueId(7), &Scope::ALL)?.expose();
+    let mut queue = admin.access(QueueId(7))?;
+    let bot = queue.add_bot(Platform::WeCom, "bot", "room")?;
+    let member = queue.add_member(bot, "li")?;
+    let reader = org.start_member_session(member)?.expose();
+    let state = Organizations::new(ORIGIN, vec![org, other])?;
+    let router = test_server(state.clone()).await;
+    let link = |credential: &str, csrf: &str, target: &str| -> TestResult<_> {
+        let data = format!("action=link&revision=0&related={target}");
+        let mut req = form(credential, csrf, &data)?;
+        *req.uri_mut() = "/o/1/tickets/1/relations".parse()?;
+        Ok(req)
+    };
+    for credential in [reader.as_str(), token.as_str(), other_session.expose()] {
+        send(
+            &router,
+            link(credential, &csrf, "2")?,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
+    }
+    send(&router, link(cookie, "wrong", "2")?, StatusCode::FORBIDDEN).await?;
+    let mut foreign = link(cookie, &csrf, "2")?;
+    foreign
+        .headers_mut()
+        .insert("origin", "https://elsewhere.example".parse()?);
+    send(&router, foreign, StatusCode::FORBIDDEN).await?;
+    for target in ["1", "2&org=2", "2&related=1"] {
+        send(
+            &router,
+            link(cookie, &csrf, target)?,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?;
+    }
+    send(&router, link(cookie, &csrf, "99")?, StatusCode::NOT_FOUND).await?;
+    state.with_org(OrgId(1), |org| {
+        assert!(
+            org.audit()
+                .iter()
+                .all(|entry| entry.related_ticket.is_none())
+        );
+        assert_eq!(
+            org.admin(cookie)?
+                .relation_revision(ticket_application::TicketId(1))?,
+            0
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn decision(cookie: &str, html: &str, action: &str) -> TestResult<Request<Vec<u8>>> {
     let input = format!(
         "version={}&routing={}&action={action}",
-        field("version")?,
-        field("routing")?
+        form_value(html, "version")?,
+        form_value(html, "routing")?
     );
-    let mut req = form(cookie, field("csrf")?, &input)?;
+    let mut req = form(cookie, form_value(html, "csrf")?, &input)?;
     *req.uri_mut() = "/o/1/tickets/1/decision".parse()?;
     Ok(req)
 }
@@ -883,6 +1337,79 @@ async fn browser_decisions_check_origin_csrf_self_review_assignment_and_freshnes
         }
         Ok(())
     })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_organization_admin_can_start_wecom_discovery() -> TestResult<()> {
+    use ticket_application::{Error, LinkState};
+    let (mut org, admin) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+    let (other, other_admin) = Organization::provision(OrgId(2), &[QueueId(7)])?;
+    let id = org.register_deployment(Platform::WeCom, "probe-bot")?;
+    let mut manager = org.admin(admin.expose())?;
+    let csrf = manager.csrf().to_owned();
+    let token = manager.issue(QueueId(7), &Scope::ALL)?.expose();
+    let mut queue = manager.access(QueueId(7))?;
+    let known = queue.add_bot(Platform::WeCom, "probe-bot", "known-group")?;
+    let member = queue.add_member(known, "known-member")?;
+    let member = org.start_member_session(member)?.expose();
+    org.admin(admin.expose())?.set_deployment(id, 0, true)?;
+    let run = org.deployment(id)?.run().ok_or(Error::NotFound)?;
+    run.report(&mut org, LinkState::Online)?;
+    let state = Organizations::new(ORIGIN, vec![org, other])?;
+    let router = test_server(state.clone()).await;
+    let start = "action=start_wecom_group_discovery&deployment=1";
+    for unauthorized in [&member, &token] {
+        send(
+            &router,
+            form(unauthorized, &csrf, start)?,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
+    }
+    let mut cross = form(admin.expose(), &csrf, start)?;
+    *cross.uri_mut() = "/o/2/settings/integrations".parse()?;
+    send(&router, cross, StatusCode::UNAUTHORIZED).await?;
+    send(
+        &router,
+        form(admin.expose(), "wrong", start)?,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    send(
+        &router,
+        form(admin.expose(), &csrf, start)?,
+        StatusCode::SEE_OTHER,
+    )
+    .await?;
+    state.with_org(OrgId(1), |org| {
+        run.observe_wecom_group(
+            org,
+            &Incoming {
+                platform: Platform::WeCom,
+                app: "probe-bot",
+                chat: "observed-group",
+                sender: "observed-member",
+                message: "discovery-message",
+                mentioned: true,
+                text: "建单 私有内容",
+            },
+        )?;
+        assert_eq!(run.routes(org)?, [known]);
+        Ok(())
+    })?;
+    let page = send(&router, home(admin.expose(), PAGE)?, StatusCode::OK).await?;
+    assert!(page.contains("observed-group"));
+    assert!(page.contains("observed-member"));
+    assert!(!page.contains("私有内容"));
+    let page = send(
+        &router,
+        home(other_admin.expose(), "/o/2/settings/integrations")?,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(!page.contains("observed-group"));
+    assert!(!page.contains("observed-member"));
     Ok(())
 }
 

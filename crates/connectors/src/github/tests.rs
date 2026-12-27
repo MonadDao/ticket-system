@@ -1,7 +1,9 @@
 use super::*;
 use crate::{Connection, Installation};
 use std::cell::{Cell, RefCell};
-use ticket_application::{BotId, Incoming, MemberId, Platform, ProjectRole, QueueId};
+use ticket_application::{
+    BotId, Incoming, MemberId, OrganizationProfile, Platform, ProjectRole, QueueId,
+};
 
 struct Fake {
     private: bool,
@@ -10,6 +12,7 @@ struct Fake {
     created: RefCell<Vec<Value>>,
     lost_response: bool,
     reads: Cell<usize>,
+    models: RefCell<Vec<Option<ModelName>>>,
 }
 
 impl Fake {
@@ -21,6 +24,7 @@ impl Fake {
             created: RefCell::new(Vec::new()),
             lost_response: false,
             reads: Cell::new(0),
+            models: RefCell::new(Vec::new()),
         }
     }
 }
@@ -51,17 +55,25 @@ impl Gateway for Fake {
             Ok(json!({"number":42}))
         }
     }
-    async fn infer(&self, data: Value) -> Result<Value, Error> {
+    async fn infer(&self, model: Option<&ModelName>, data: Value) -> Result<Value, Error> {
         assert_eq!(
             data,
             json!({"ticket":"登录失败","candidates":[[8,"无法登录"]]})
         );
+        self.models.borrow_mut().push(model.cloned());
         Ok(self.decision.clone())
     }
 }
 
 fn setup() -> Result<(Binding, Mutex<Organization>, String), Error> {
-    let (mut org, session) = Organization::provision(OrgId(1), &[QueueId(1)])?;
+    setup_with_profile(OrganizationProfile::default())
+}
+
+fn setup_with_profile(
+    profile: OrganizationProfile,
+) -> Result<(Binding, Mutex<Organization>, String), Error> {
+    let (mut org, session) =
+        Organization::provision_with_profile(OrgId(1), &[QueueId(1)], profile)?;
     let mut admin = org.admin(session.expose())?;
     let project = admin.create_project(QueueId(1), "服务台", "acme/internal")?;
     let mut access = admin.access(QueueId(1))?;
@@ -99,6 +111,51 @@ fn setup() -> Result<(Binding, Mutex<Organization>, String), Error> {
 }
 
 #[tokio::test]
+async fn issue_deduplication_uses_the_model_selected_at_claim() -> Result<(), Error> {
+    let first = ModelName::try_from("test-model:small")?;
+    let second = ModelName::try_from("test-model:large")?;
+    let profile = OrganizationProfile::new(None, vec![first.clone(), second.clone()], None)?;
+    let (binding, tenant, cookie) = setup_with_profile(profile)?;
+    let job = {
+        let mut org = tenant.lock().map_err(|_| Error::Unavailable)?;
+        org.admin(&cookie)?.set_issue_model(Some(first.clone()))?;
+        let job = org
+            .claim_issue(binding.project, &binding.repository)?
+            .ok_or(Error::NotFound)?;
+        org.admin(&cookie)?.set_issue_model(Some(second))?;
+        job
+    };
+    let fake = Fake::with(json!({"decision":"match","number":8}));
+    assert_eq!(binding.sync(&tenant, &fake, &job).await?, 8);
+    assert_eq!(fake.models.borrow().as_slice(), &[Some(first)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabling_deepseek_revokes_external_access_for_a_claimed_job() -> Result<(), Error> {
+    let external = ModelName::try_from("deepseek/test-model")?;
+    let profile = OrganizationProfile::new(None, vec![external.clone()], Some(external.clone()))?;
+    let (binding, tenant, cookie) = setup_with_profile(profile)?;
+    let job = {
+        let mut org = tenant.lock().map_err(|_| Error::Unavailable)?;
+        let job = org
+            .claim_issue(binding.project, &binding.repository)?
+            .ok_or(Error::NotFound)?;
+        let mut admin = org.admin(&cookie)?;
+        admin.set_issue_model(None)?;
+        admin.set_issue_model(Some(external))?;
+        job
+    };
+    let fake = Fake::with(json!({"decision":"match","number":8}));
+    assert_eq!(
+        binding.sync(&tenant, &fake, &job).await,
+        Err(Error::Forbidden)
+    );
+    assert!(fake.models.borrow().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn matched_closed_issue_is_reused_and_privately_sent_to_the_assignee() -> Result<(), Error> {
     let (binding, tenant, _) = setup()?;
     let fake = Fake::with(json!({"decision":"match","number":8}));
@@ -107,6 +164,7 @@ async fn matched_closed_issue_is_reused_and_privately_sent_to_the_assignee() -> 
         Outcome::Linked(TicketId(1), 8)
     );
     assert!(fake.created.borrow().is_empty());
+    assert_eq!(fake.models.borrow().as_slice(), &[None]);
     let org = tenant.lock().map_err(|_| Error::Unavailable)?;
     let install = Installation::new(
         OrgId(1),
@@ -123,7 +181,9 @@ async fn matched_closed_issue_is_reused_and_privately_sent_to_the_assignee() -> 
             .to_string()
             .contains("https://github.com/acme/internal/issues/8")
     );
-    assert!(install.next_push(&org, BotId(1)).is_none());
+    let push = install.next_push(&org, BotId(1)).ok_or(Error::NotFound)?;
+    assert_eq!(push.body["receive_id"], "chat");
+    assert_eq!(push.body["content"], r#"{"text":"工单 #1 · 执行中"}"#);
     Ok(())
 }
 

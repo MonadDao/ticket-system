@@ -93,6 +93,18 @@ pub(super) fn valid_key(value: &str) -> bool {
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+pub(super) fn valid_request_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+pub(super) fn valid_title(title: &str) -> bool {
+    !title.is_empty() && title.chars().count() <= 160 && !title.chars().any(char::is_control)
+}
+
 pub(super) fn valid_app(platform: Platform, app: &str) -> bool {
     if !valid_key(app) {
         return false;
@@ -286,12 +298,7 @@ impl Access<'_> {
         let Actor::Token(token) = self.actor else {
             return Err(Error::Forbidden);
         };
-        if key.is_empty()
-            || key.len() > 128
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        {
+        if !valid_request_key(key) {
             return Err(Error::Invalid);
         }
         let request = (token, key.to_owned());
@@ -385,7 +392,7 @@ impl Organization {
             return Err(Error::Forbidden);
         }
         let title = title.trim();
-        if title.is_empty() || title.chars().count() > 160 || title.chars().any(char::is_control) {
+        if !valid_title(title) {
             return Err(Error::Invalid);
         }
         let id = TicketId(next_id(self.tickets.len())?);

@@ -1,8 +1,12 @@
 //! A platform installation owns one connection, independent of the number of group routes.
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 use crate::{
-    Actor, Admin, BotId, Error, OrgId, Organization, Platform, next_id, operations::valid_app,
+    Actor, Admin, BotId, Error, Incoming, OrgId, Organization, Platform, next_id,
+    operations::{valid_app, valid_key},
 };
 
 /// Local identifier for a provisioned bot application. Not a group route.
@@ -26,6 +30,31 @@ pub enum LinkState {
     Stale,
 }
 
+/// Safe classification of a frame received on an authenticated WeCom connection.
+pub enum WecomFrame {
+    /// Successful acknowledgement of a pending platform heartbeat.
+    Heartbeat,
+    /// User message callback before application authorization.
+    Message,
+    /// Platform event, such as entering a conversation.
+    Event,
+    /// Unrecognized command or malformed payload.
+    Ignored,
+}
+
+/// Receive counters for the current deployment. Contains no message data.
+#[derive(Clone, Copy, Default)]
+pub struct WecomTraffic {
+    /// Confirmed application heartbeats.
+    pub heartbeats: u64,
+    /// User message callbacks.
+    pub messages: u64,
+    /// Other platform events.
+    pub events: u64,
+    /// Unrecognized or malformed frames.
+    pub ignored: u64,
+}
+
 /// Non-secret metadata registered by the trusted host, never by a browser or API token.
 pub struct Deployment {
     id: DeploymentId,
@@ -35,6 +64,14 @@ pub struct Deployment {
     revision: u64,
     state: LinkState,
     updated: Instant,
+    group_discovery: Option<GroupDiscovery>,
+    wecom_traffic: WecomTraffic,
+}
+
+struct GroupDiscovery {
+    expires: Instant,
+    candidates: BTreeSet<(String, String)>,
+    seen_callback: bool,
 }
 
 impl Deployment {
@@ -80,13 +117,47 @@ impl Deployment {
             revision: self.revision,
         })
     }
+
+    /// WeCom groups and senders to review in the organization settings.
+    /// Observation grants no group or member permission.
+    pub fn wecom_group_candidates(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.active_discovery()
+            .into_iter()
+            .flat_map(|discovery| &discovery.candidates)
+            .map(|(chat, sender)| (chat.as_str(), sender.as_str()))
+    }
+
+    /// Whether an administrator has opened a current discovery window.
+    #[must_use]
+    pub fn wecom_discovery_active(&self) -> bool {
+        self.active_discovery().is_some()
+    }
+
+    /// Whether a callback arrived during the current discovery window.
+    #[must_use]
+    pub fn wecom_discovery_has_activity(&self) -> bool {
+        self.active_discovery()
+            .is_some_and(|discovery| discovery.seen_callback)
+    }
+
+    /// Returns the current counters for an organization administrator.
+    #[must_use]
+    pub fn wecom_traffic(&self) -> WecomTraffic {
+        self.wecom_traffic
+    }
+
+    fn active_discovery(&self) -> Option<&GroupDiscovery> {
+        self.group_discovery
+            .as_ref()
+            .filter(|discovery| Instant::now() < discovery.expires)
+    }
 }
 
 impl Organization {
     // A host with no registered workers can still provide its own authenticated
     // transports. Once managed, a tenant only accepts its live installations.
     pub(super) fn connected(&self, platform: Platform, app: &str) -> bool {
-        self.deployments.is_empty()
+        !self.managed_bots
             || self
                 .deployments
                 .values()
@@ -94,7 +165,7 @@ impl Organization {
     }
 
     pub(super) fn supports(&self, platform: Platform, app: &str) -> bool {
-        self.deployments.is_empty()
+        !self.managed_bots
             || self
                 .deployments
                 .values()
@@ -122,6 +193,7 @@ impl Organization {
             return Err(Error::Conflict);
         }
         let id = DeploymentId(next_id(self.deployments.len())?);
+        self.managed_bots = true;
         self.deployments.insert(
             id,
             Deployment {
@@ -132,6 +204,8 @@ impl Organization {
                 revision: 0,
                 state: LinkState::Stopped,
                 updated: Instant::now(),
+                group_discovery: None,
+                wecom_traffic: WecomTraffic::default(),
             },
         );
         Ok(id)
@@ -150,6 +224,24 @@ impl Admin<'_> {
     /// Only this organization's explicitly provisioned applications.
     pub fn deployments(&self) -> impl Iterator<Item = &Deployment> {
         self.0.deployments.values()
+    }
+
+    /// Opens a bounded window for identifying groups and senders from WeCom ticket commands.
+    /// Starting discovery again replaces earlier candidates.
+    ///
+    /// # Errors
+    /// Rejects unprovisioned, non-WeCom or offline deployments.
+    pub fn start_wecom_group_discovery(&mut self, id: DeploymentId) -> Result<(), Error> {
+        let deployment = self.0.deployments.get_mut(&id).ok_or(Error::NotFound)?;
+        if deployment.platform != Platform::WeCom || deployment.state() != LinkState::Online {
+            return Err(Error::Conflict);
+        }
+        deployment.group_discovery = Some(GroupDiscovery {
+            expires: Instant::now() + Duration::from_secs(3600),
+            candidates: BTreeSet::new(),
+            seen_callback: false,
+        });
+        Ok(())
     }
 
     /// Request a connection or revoke the current one, without altering group grants.
@@ -192,6 +284,8 @@ impl Admin<'_> {
             LinkState::Stopped
         };
         d.updated = Instant::now();
+        d.group_discovery = None;
+        d.wecom_traffic = WecomTraffic::default();
         let action = if enabled {
             "deployment.start"
         } else {
@@ -224,6 +318,92 @@ impl DeploymentRun {
     pub fn check(self, org: &Organization) -> Result<(), Error> {
         if org.id != self.org || org.deployment(self.id)?.run() != Some(self) {
             return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
+    /// Records a classified frame before any group or member filtering.
+    ///
+    /// # Errors
+    /// Rejects foreign, replaced or non-WeCom connections.
+    pub fn record_wecom_frame(
+        self,
+        org: &mut Organization,
+        frame: WecomFrame,
+    ) -> Result<(), Error> {
+        self.check(org)?;
+        let deployment = org.deployments.get_mut(&self.id).ok_or(Error::NotFound)?;
+        if deployment.platform != Platform::WeCom {
+            return Err(Error::Forbidden);
+        }
+        if matches!(frame, WecomFrame::Message)
+            && let Some(discovery) = &mut deployment.group_discovery
+            && Instant::now() < discovery.expires
+        {
+            discovery.seen_callback = true;
+        }
+        let counter = match frame {
+            WecomFrame::Heartbeat => &mut deployment.wecom_traffic.heartbeats,
+            WecomFrame::Message => &mut deployment.wecom_traffic.messages,
+            WecomFrame::Event => &mut deployment.wecom_traffic.events,
+            WecomFrame::Ignored => &mut deployment.wecom_traffic.ignored,
+        };
+        *counter = counter.saturating_add(1);
+        Ok(())
+    }
+
+    /// Records group and sender metadata from ordinary ticket commands during
+    /// discovery, without taking over normal dispatch or granting permissions.
+    ///
+    /// # Errors
+    /// Rejects mismatched, stale or invalid discovery events.
+    pub fn observe_wecom_group(
+        self,
+        org: &mut Organization,
+        input: &Incoming<'_>,
+    ) -> Result<(), Error> {
+        if input.platform != Platform::WeCom {
+            return Ok(());
+        }
+        let Some(("建单", title)) = input.text.trim().split_once(char::is_whitespace) else {
+            return Ok(());
+        };
+        if title.trim().is_empty() {
+            return Ok(());
+        }
+        self.check(org)?;
+        let deployment = org.deployments.get_mut(&self.id).ok_or(Error::NotFound)?;
+        if deployment.active_discovery().is_none() {
+            return Ok(());
+        }
+        if deployment.platform != input.platform
+            || deployment.app != input.app
+            || deployment.state() != LinkState::Online
+            || !input.mentioned
+            || !valid_key(input.chat)
+            || !valid_key(input.sender)
+            || !valid_key(input.message)
+        {
+            return Err(Error::Forbidden);
+        }
+        let already_bound = org.bots.values().any(|bot| {
+            bot.enabled
+                && bot.platform == input.platform
+                && bot.app == input.app
+                && bot.chat == input.chat
+                && org.members.values().any(|member| {
+                    member.bot == bot.id && member.active && member.sender == input.sender
+                })
+        });
+        if already_bound {
+            return Ok(());
+        }
+        if let Some(discovery) = &mut deployment.group_discovery
+            && discovery.candidates.len() < 16
+        {
+            discovery
+                .candidates
+                .insert((input.chat.to_owned(), input.sender.to_owned()));
         }
         Ok(())
     }
@@ -266,6 +446,94 @@ impl DeploymentRun {
 mod tests {
     use super::*;
     use crate::QueueId;
+
+    #[test]
+    fn group_discovery_is_bounded_and_does_not_authorize_a_sender() -> Result<(), Error> {
+        let (mut org, cookie) = Organization::provision(OrgId(1), &[QueueId(7)])?;
+        let (mut other, _) = Organization::provision(OrgId(2), &[QueueId(7)])?;
+        let id = org.register_deployment(Platform::WeCom, "bot")?;
+        assert_eq!(
+            org.admin(cookie.expose())?.start_wecom_group_discovery(id),
+            Err(Error::Conflict)
+        );
+        org.admin(cookie.expose())?.set_deployment(id, 0, true)?;
+        let run = org.deployment(id)?.run().ok_or(Error::NotFound)?;
+        run.report(&mut org, LinkState::Online)?;
+        let event = || Incoming {
+            platform: Platform::WeCom,
+            app: "bot",
+            chat: "room",
+            sender: "member",
+            message: "example",
+            mentioned: true,
+            text: "建单 测试",
+        };
+        run.observe_wecom_group(&mut org, &event())?;
+        assert_eq!(org.deployment(id)?.wecom_group_candidates().count(), 0);
+        org.admin(cookie.expose())?
+            .start_wecom_group_discovery(id)?;
+        assert_eq!(
+            run.observe_wecom_group(&mut other, &event()),
+            Err(Error::Forbidden)
+        );
+        for invalid in [
+            Incoming {
+                app: "other",
+                ..event()
+            },
+            Incoming {
+                mentioned: false,
+                ..event()
+            },
+        ] {
+            assert_eq!(
+                run.observe_wecom_group(&mut org, &invalid),
+                Err(Error::Forbidden)
+            );
+        }
+        run.observe_wecom_group(
+            &mut org,
+            &Incoming {
+                text: "普通聊天",
+                ..event()
+            },
+        )?;
+        assert_eq!(org.deployment(id)?.wecom_group_candidates().count(), 0);
+        for _ in 0..2 {
+            run.observe_wecom_group(&mut org, &event())?;
+        }
+        assert_eq!(
+            org.deployment(id)?
+                .wecom_group_candidates()
+                .collect::<Vec<_>>(),
+            [("room", "member")]
+        );
+        for number in 0..20 {
+            run.observe_wecom_group(
+                &mut org,
+                &Incoming {
+                    chat: &format!("room-{number}"),
+                    ..event()
+                },
+            )?;
+        }
+        assert_eq!(org.deployment(id)?.wecom_group_candidates().count(), 16);
+        assert!(run.routes(&org)?.is_empty());
+        assert_eq!(org.receive(event()), Err(Error::Forbidden));
+        org.deployments
+            .get_mut(&id)
+            .and_then(|d| d.group_discovery.as_mut())
+            .ok_or(Error::NotFound)?
+            .expires = Instant::now();
+        assert_eq!(org.deployment(id)?.wecom_group_candidates().count(), 0);
+        org.admin(cookie.expose())?.set_deployment(id, 1, false)?;
+        assert_eq!(
+            run.observe_wecom_group(&mut org, &event()),
+            Err(Error::Forbidden)
+        );
+        assert!(!org.deployment(id)?.wecom_discovery_active());
+        Ok(())
+    }
 
     #[test]
     fn an_offline_worker_cannot_claim_to_still_be_online() -> Result<(), Error> {

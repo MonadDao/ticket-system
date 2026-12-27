@@ -1,5 +1,7 @@
 use leptos::prelude::*;
 
+use crate::ui::{self, Tone};
+
 pub use ticket_application::Status;
 
 /// Renders a status as readable text with matching semantic colors.
@@ -8,15 +10,15 @@ pub fn TicketStatusBadge(
     /// Status already selected for display by the page model.
     status: Status,
 ) -> impl IntoView {
-    let (label, class) = match status {
-        Status::Open => ("待处理", "bg-status-open text-status-open-fg"),
-        Status::PendingReview => ("待审查", "bg-status-open text-status-open-fg"),
-        Status::Rejected => ("已驳回", "bg-status-closed text-status-closed-fg"),
-        Status::AwaitingIssue => ("待关联 GitHub Issue", "bg-status-open text-status-open-fg"),
-        Status::InProgress => ("执行中", "bg-status-open text-status-open-fg"),
-        Status::Closed => ("已关闭", "bg-status-closed text-status-closed-fg"),
+    let (label, tone) = match status {
+        Status::Open => ("待处理", Tone::Info),
+        Status::PendingReview => ("待审查", Tone::Warning),
+        Status::Rejected => ("已驳回", Tone::Danger),
+        Status::AwaitingIssue => ("待关联 GitHub Issue", Tone::Pending),
+        Status::InProgress => ("执行中", Tone::Success),
+        Status::Closed => ("已关闭", Tone::Neutral),
     };
-    view! { <span class=class data-status=status_name(status)>{label}</span> }
+    ui::status_badge(label, tone, Some(status_name(status)))
 }
 
 pub(crate) fn status_name(status: Status) -> &'static str {
@@ -39,8 +41,8 @@ pub fn TicketHeading(
     status: Status,
 ) -> impl IntoView {
     view! {
-        <header>
-            <h1>{title}</h1>
+        <header class="flex flex-wrap items-center gap-3">
+            <h1 class=ui::H1>{title}</h1>
             <TicketStatusBadge status=status/>
         </header>
     }

@@ -4,11 +4,13 @@ use std::collections::BTreeSet;
 use ticket_domain::{ProjectAction, Status};
 
 use crate::{
-    Actor, Admin, BotId, Error, MemberId, OrgId, Organization, ProjectId, ProjectRole, TicketId,
+    Actor, Admin, BotId, Error, MemberId, ModelName, OrgId, Organization, ProjectId, ProjectRole,
+    TicketId,
 };
 
 /// GitHub coordination state. A timed-out write must never trigger an automatic second POST.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sync {
     /// Waiting for approval or for the worker to run.
     Pending,
@@ -32,6 +34,8 @@ pub struct IssueJob {
     ticket: TicketId,
     repository: String,
     title: String,
+    model: Option<ModelName>,
+    model_revision: u64,
     verify: Option<u64>,
     grant_revision: Option<u64>,
 }
@@ -47,6 +51,11 @@ impl IssueJob {
     pub fn title(&self) -> &str {
         &self.title
     }
+    /// Organization's model selection at claim time. None uses the host default.
+    #[must_use]
+    pub fn model(&self) -> Option<&ModelName> {
+        self.model.as_ref()
+    }
     /// Stable local ticket number.
     #[must_use]
     pub fn ticket(&self) -> TicketId {
@@ -60,7 +69,8 @@ impl IssueJob {
 }
 
 /// A direct message to the designated executor or a completion recipient.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NoticeKind {
     /// Work is ready for execution, with a private link for development tickets.
     Assigned,
@@ -71,7 +81,7 @@ pub enum NoticeKind {
 /// Tenant-bound receipt for a single direct notification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Notice {
-    org: OrgId,
+    pub(super) org: OrgId,
     /// Bot used for this member's private delivery.
     pub bot: BotId,
     /// Recipient, deduplicated across roles.
@@ -80,7 +90,7 @@ pub struct Notice {
     pub ticket: TicketId,
     /// Determines whether to include the private issue URL.
     pub kind: NoticeKind,
-    sequence: usize,
+    pub(super) sequence: usize,
 }
 
 impl Admin<'_> {
@@ -124,7 +134,8 @@ impl Organization {
             && t.repository.is_some()
             && t.repository == p.repository
             && t.github_repo == p.github_repo
-            && (self.github.is_none() || self.github_binding(p.id).is_some())
+            && ((self.github.is_none() && t.github_repo.is_none())
+                || self.github_binding(p.id).is_some())
             && p.executor().is_some_and(|e| self.active(e))
             && t.reviewer
                 .is_some_and(|r| self.active(r) && p.grants(r, ProjectRole::Reviewer))
@@ -133,7 +144,7 @@ impl Organization {
                     self.active(author) && p.grants(author, ProjectRole::Requester)
                 }
                 Actor::Token(token) => self.tokens.get(&token).is_some_and(|t| t.info.active()),
-                Actor::Admin | Actor::IssueWorker => false,
+                Actor::Admin | Actor::IssueWorker | Actor::BotWorker => false,
             }
     }
 
@@ -149,9 +160,12 @@ impl Organization {
         let p = self.projects.get(&project).ok_or(Error::NotFound)?;
         let binding = self.github_binding(project);
         if p.repository.as_deref() != Some(repository)
-            || (self.github.is_some() && binding.is_none())
+            || ((self.github.is_some() || p.github_repo.is_some()) && binding.is_none())
         {
             return Err(Error::Forbidden);
+        }
+        if !self.profile.model_updates_ready() {
+            return Ok(None);
         }
         if self.tickets.values().any(|t| {
             matches!(t.sync, Sync::Checking | Sync::Creating)
@@ -175,15 +189,19 @@ impl Organization {
             None
         };
         t.sync = Sync::Checking;
-        Ok(Some(IssueJob {
+        let job = IssueJob {
             org: self.id,
             project,
             ticket: id,
             repository: repository.to_owned(),
             title: t.title.clone(),
+            model: self.profile.issue_model().cloned(),
+            model_revision: self.profile.model_revision(),
             verify,
             grant_revision,
-        }))
+        };
+        self.record_in(Actor::IssueWorker, "issue.claim", id.0, Some(project));
+        Ok(Some(job))
     }
 
     fn check_job(&self, job: &IssueJob) -> Result<(), Error> {
@@ -215,6 +233,30 @@ impl Organization {
             return Err(Error::Forbidden);
         }
         Ok(())
+    }
+
+    /// Authorizes a new external inference request for the claimed selection.
+    ///
+    /// # Errors
+    /// Rejects revoked job grants or a model selection changed since claim.
+    pub fn check_external_issue_model(&self, job: &IssueJob) -> Result<(), Error> {
+        self.check_issue_grant(job)?;
+        if !self.profile.external_model_allowed(job.model_revision) {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
+    /// Provides an organization credential to a worker with a current external inference grant.
+    ///
+    /// # Errors
+    /// Rejects a revoked grant, a changed model, or an organization without a credential.
+    pub fn deepseek_key(&self, job: &IssueJob) -> Result<&crate::DeepSeekKey, Error> {
+        self.check_external_issue_model(job)?;
+        if job.model().and_then(ModelName::deepseek_id).is_none() {
+            return Err(Error::Forbidden);
+        }
+        self.profile.deepseek_key().ok_or(Error::Unavailable)
     }
 
     /// Rechecks approval immediately before the only allowed create attempt.
@@ -269,6 +311,7 @@ impl Organization {
             .map_err(|_| Error::Conflict)?;
         t.issue = Some(number);
         t.sync = Sync::Linked;
+        self.queue_status(job.ticket);
         self.notify(job.ticket, NoticeKind::Assigned);
         self.record_in(
             Actor::IssueWorker,
@@ -279,7 +322,7 @@ impl Organization {
         Ok(Some(number))
     }
 
-    fn recipients(&self, id: TicketId, kind: NoticeKind) -> BTreeSet<MemberId> {
+    pub(super) fn recipients(&self, id: TicketId, kind: NoticeKind) -> BTreeSet<MemberId> {
         let mut result = BTreeSet::new();
         let Some(ticket) = self.tickets.get(&id) else {
             return result;
@@ -290,7 +333,7 @@ impl Organization {
         match kind {
             NoticeKind::Assigned if ticket.state.status() == Status::InProgress => {
                 let linked_allowed = ticket.repository.is_none()
-                    || self.github.is_none()
+                    || (self.github.is_none() && ticket.github_repo.is_none())
                     || self.github_binding(p.id).is_some_and(|r| {
                         Some(r.id()) == ticket.github_repo
                             && Some(r.name()) == ticket.repository.as_deref()
@@ -323,6 +366,15 @@ impl Organization {
 
     pub(super) fn notify(&mut self, id: TicketId, kind: NoticeKind) {
         self.notices.retain(|(ticket, _), _| *ticket != id);
+        // Assignment revisions survive restarts even when the audit log is stored separately.
+        let Some(project) = self
+            .tickets
+            .get(&id)
+            .and_then(|ticket| ticket.project)
+            .and_then(|project| self.projects.get(&project))
+        else {
+            return;
+        };
         for member in self.recipients(id, kind) {
             if let Some(m) = self.members.get(&member) {
                 self.notices.insert(
@@ -333,7 +385,7 @@ impl Organization {
                         member,
                         ticket: id,
                         kind,
-                        sequence: self.audit.len(),
+                        sequence: project.routing_revision,
                     },
                 );
             }
@@ -410,6 +462,15 @@ impl Organization {
         let key = (receipt.ticket, receipt.member);
         if self.notices.get(&key) == Some(&receipt) {
             self.notices.remove(&key);
+        }
+    }
+
+    /// Removes a definitively rejected private delivery and records the failure.
+    /// A receipt for a superseded assignment has no effect.
+    pub fn reject_notice(&mut self, receipt: Notice) {
+        if self.notices.get(&(receipt.ticket, receipt.member)) == Some(&receipt) {
+            self.acknowledge_notice(receipt);
+            self.record(Actor::BotWorker, "notice.rejected", receipt.ticket.0);
         }
     }
 }

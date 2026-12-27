@@ -5,7 +5,8 @@ use crate::{
 use ticket_domain::Status;
 
 /// Supported interactive bot transports.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Platform {
     /// WeCom intelligent bot.
     WeCom,
@@ -223,6 +224,15 @@ impl Organization {
     pub fn acknowledge(&mut self, event: Delivery) {
         if self.pending.get(&event.ticket) == Some(&event) {
             self.pending.remove(&event.ticket);
+        }
+    }
+
+    /// Removes a definitively rejected status delivery and records the failure.
+    /// A receipt for an older status has no effect.
+    pub fn reject_delivery(&mut self, event: Delivery) {
+        if self.pending.get(&event.ticket) == Some(&event) {
+            self.acknowledge(event);
+            self.record(Actor::BotWorker, "delivery.rejected", event.ticket.0);
         }
     }
 }

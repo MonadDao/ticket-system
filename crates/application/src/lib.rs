@@ -7,45 +7,59 @@ mod deployment;
 mod github;
 mod issues;
 mod operations;
+mod persistence;
+mod profile;
 mod projects;
+mod relations;
+mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
+
 pub use access::{Access, Admin, IssuedToken, Scope, TokenInfo};
 pub use board::{Board, BoardGroup, BoardTask, BoardTicket, MemberCookie};
 pub use chat::{Delivery, Incoming, Platform, Reply};
-pub use deployment::{Deployment, DeploymentId, DeploymentRun, LinkState};
+pub use deployment::{
+    Deployment, DeploymentId, DeploymentRun, LinkState, WecomFrame, WecomTraffic,
+};
 pub use github::GithubRepository;
 pub use issues::{IssueJob, Notice, NoticeKind, Sync};
 pub use operations::{Bot, Member, TicketView};
+pub use persistence::WorkspaceStore;
+pub use profile::{
+    DeepSeekKey, ModelChange, ModelName, ModelSettingsStore, ModelUpdate, OrganizationProfile,
+};
 pub use projects::{MemberAction, Project, ProjectId, ProjectRole};
+pub use relations::{RelatedTicket, RelationAction};
 use ticket_auth::{Secret, Verifier};
 pub use ticket_domain::Status;
+pub use workspace::WorkspaceData;
 
 /// Organization selected by the server before resolving a credential.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct OrgId(pub u64);
 
 /// Queue within an organization.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct QueueId(pub u64);
 
 /// Installation for a single authorized conversation.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct BotId(pub u64);
 
 /// Ordinary member linked to a platform identity.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct MemberId(pub u64);
 
 /// Organization-local ticket number.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct TicketId(pub u64);
 
 /// Public lookup identifier, insufficient for authentication.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct TokenId(pub u64);
 
 /// Failures do not include request data, identities or secrets.
@@ -85,6 +99,8 @@ impl std::error::Error for Error {}
 pub enum Actor {
     /// Repository-specific issue synchronizer.
     IssueWorker,
+    /// Trusted transport delivering a queued chat notification.
+    BotWorker,
     /// Provisioning administrator of this isolated instance.
     Admin,
     /// Machine credential.
@@ -104,24 +120,31 @@ pub struct Audit {
     pub target: u64,
     /// Project boundary at the time of the change, if applicable.
     pub project: Option<ProjectId>,
+    /// Other organization-local ticket for a relation change.
+    pub related_ticket: Option<TicketId>,
 }
 
-/// Single-process reference implementation. A mutable borrow covers a complete
-/// operation. No network I/O or awaiting is allowed inside that boundary.
+/// Tenant working set. The serving host uses [Self::transact] to publish
+/// changes only after the corresponding database commit.
 pub struct Organization {
     id: OrgId,
+    persistence: Option<persistence::Persistence>,
+    profile: OrganizationProfile,
     queues: BTreeSet<QueueId>,
     session: Verifier,
     session_until: Instant,
+    handoff_claimed: bool,
     csrf: Secret,
     member_sessions: BTreeMap<MemberId, board::MemberSession>,
     tokens: BTreeMap<TokenId, access::Token>,
     deployments: BTreeMap<DeploymentId, Deployment>,
+    managed_bots: bool,
     bots: BTreeMap<BotId, Bot>,
     members: BTreeMap<MemberId, Member>,
     projects: BTreeMap<ProjectId, Project>,
     github: Option<github::Github>,
     tickets: BTreeMap<TicketId, operations::Ticket>,
+    relations: BTreeMap<TicketId, relations::Relations>,
     receipts: BTreeMap<(BotId, String), (MemberId, TicketId)>,
     api_receipts: BTreeMap<(TokenId, String), TicketId>,
     pending: BTreeMap<TicketId, Delivery>,
@@ -137,6 +160,18 @@ impl Organization {
     /// # Errors
     /// Rejects empty or zero identifiers and unavailable system randomness.
     pub fn provision(id: OrgId, queues: &[QueueId]) -> Result<(Self, Secret), Error> {
+        Self::provision_with_profile(id, queues, OrganizationProfile::default())
+    }
+
+    /// Provisions an organization with display and model settings from the trusted host.
+    ///
+    /// # Errors
+    /// Rejects empty or zero identifiers and unavailable system randomness.
+    pub fn provision_with_profile(
+        id: OrgId,
+        queues: &[QueueId],
+        profile: OrganizationProfile,
+    ) -> Result<(Self, Secret), Error> {
         if id.0 == 0 || queues.is_empty() || queues.contains(&QueueId(0)) {
             return Err(Error::Invalid);
         }
@@ -144,18 +179,23 @@ impl Organization {
         let (_, csrf) = Verifier::issue().map_err(|_| Error::Unavailable)?;
         let org = Self {
             id,
+            persistence: None,
+            profile,
             queues: queues.iter().copied().collect(),
             session,
             session_until: Instant::now() + std::time::Duration::from_secs(1800),
+            handoff_claimed: false,
             csrf,
             member_sessions: BTreeMap::new(),
             tokens: BTreeMap::new(),
             deployments: BTreeMap::new(),
+            managed_bots: false,
             bots: BTreeMap::new(),
             members: BTreeMap::new(),
             projects: BTreeMap::new(),
             github: None,
             tickets: BTreeMap::new(),
+            relations: BTreeMap::new(),
             receipts: BTreeMap::new(),
             api_receipts: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -193,6 +233,7 @@ impl Organization {
             action,
             target,
             project,
+            related_ticket: None,
         });
     }
 }

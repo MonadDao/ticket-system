@@ -72,8 +72,11 @@ impl Organization {
         (project.repository.as_deref() == Some(grant.name())).then_some(grant)
     }
 
-    /// Pick one authorized project with eligible work. A revoked project's backlog stays pending.
+    /// Pick one authorized project with eligible work. Wait during a model configuration write.
     pub fn github_ready(&self) -> Option<(ProjectId, GithubRepository)> {
+        if !self.profile.model_updates_ready() {
+            return None;
+        }
         self.tickets.iter().find_map(|(&id, t)| {
             if !matches!(t.sync, crate::Sync::Pending | crate::Sync::Verify(_))
                 || !self.sync_allowed(id)

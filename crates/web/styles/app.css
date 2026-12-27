@@ -1,0 +1,25 @@
+@import "tailwindcss" source(none);
+@import "./theme.css";
+@import "./vendor/basecoat-vega.css";
+@source "../src/**/*.rs";
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply min-h-dvh bg-background font-sans text-sm text-foreground antialiased;
+  }
+
+  /* Keep the browser's keyboard affordance for native disclosure and links. */
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0s !important;
+    }
+  }
+}

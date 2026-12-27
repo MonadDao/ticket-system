@@ -6,8 +6,8 @@ use ticket_auth::{Secret, Verifier};
 use ticket_domain::{Status, TicketVersion};
 
 use crate::{
-    Actor, Error, MemberAction, MemberId, Organization, Project, ProjectId, QueueId, TicketId,
-    operations::Ticket,
+    Actor, Error, MemberAction, MemberId, Organization, Project, ProjectId, QueueId, RelatedTicket,
+    TicketId, operations::Ticket,
 };
 
 pub(super) struct MemberSession {
@@ -36,6 +36,8 @@ impl MemberCookie {
 
 /// Authorized organization snapshot. Never accepted as authority for writes.
 pub struct Board {
+    /// Plain-text organization label for the authenticated viewer.
+    pub organization_name: String,
     /// Member name or None for the organization administrator.
     pub member: Option<String>,
     /// Visible groups, with the original unclassified queue under None.
@@ -83,6 +85,8 @@ pub struct BoardTicket {
     pub executor: Option<String>,
     /// Available actions, checked again at submission.
     pub task: Option<BoardTask>,
+    /// Direct links whose other endpoint is also visible to the viewer.
+    pub related: Vec<RelatedTicket>,
 }
 
 /// Action controls to show for this viewer.
@@ -180,6 +184,7 @@ impl Organization {
                 .push(self.board_ticket(viewer, id, ticket, project));
         }
         Ok(Board {
+            organization_name: self.display_name(),
             member: viewer
                 .and_then(|id| self.members.get(&id))
                 .map(|m| m.sender.clone()),
@@ -237,10 +242,12 @@ impl Organization {
                 Actor::Token(_) => "API".to_owned(),
                 Actor::Admin => "管理员".to_owned(),
                 Actor::IssueWorker => "GitHub".to_owned(),
+                Actor::BotWorker => "机器人".to_owned(),
             },
             reviewer: ticket.reviewer.map(label),
             executor: executor.map(label),
             task,
+            related: self.related_tickets(id, viewer),
         }
     }
 
