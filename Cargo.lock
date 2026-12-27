@@ -2951,7 +2951,7 @@ dependencies = [
  "argon2",
  "base64",
  "getrandom 0.4.4",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "subtle",
 ]
 
@@ -2995,7 +2995,7 @@ dependencies = [
  "base64",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "sqlx",
  "subtle",
  "tempfile",
@@ -3022,7 +3022,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "ticket-application",
  "tokio",
  "trillium",
